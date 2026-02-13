@@ -1547,6 +1547,66 @@ kgsl_bind_finalize(struct tu_kgsl_queue_submit *submit)
    }
 }
 
+struct kgsl_profiling {
+   struct kgsl_command_object cmd_obj;
+
+#if HAVE_PERFETTO
+   uint64_t start_ts;
+#endif
+};
+
+static VkResult
+kgsl_profiling_alloc(struct kgsl_profiling *profiling,
+                     struct tu_queue *queue,
+                     struct tu_u_trace_submission_data *u_trace_submission_data)
+{
+   mtx_lock(&queue->device->kgsl_profiling_mutex);
+   VkResult result =
+      tu_suballoc_bo_alloc(&u_trace_submission_data->kgsl.timestamp_bo,
+                           &queue->device->kgsl_profiling_suballoc,
+                           sizeof(struct kgsl_cmdbatch_profiling_buffer), 4);
+   mtx_unlock(&queue->device->kgsl_profiling_mutex);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct tu_suballoc_bo *bo = &u_trace_submission_data->kgsl.timestamp_bo;
+   profiling->cmd_obj = {
+      .offset = bo->iova - bo->bo->iova,
+      .gpuaddr = bo->bo->iova,
+      .size = sizeof(struct kgsl_cmdbatch_profiling_buffer),
+      .flags = KGSL_OBJLIST_MEMOBJ | KGSL_OBJLIST_PROFILE,
+      .id = bo->bo->gem_handle,
+   };
+
+   void *buffer_data = tu_suballoc_bo_map(bo);
+   memset(buffer_data, 0, sizeof(struct kgsl_cmdbatch_profiling_buffer));
+
+   return VK_SUCCESS;
+}
+
+static void
+kgsl_profiling_free(struct kgsl_profiling *profiling,
+                    struct tu_queue *queue,
+                    struct tu_u_trace_submission_data *u_trace_submission_data)
+{
+   mtx_lock(&queue->device->kgsl_profiling_mutex);
+   tu_suballoc_bo_free(&queue->device->kgsl_profiling_suballoc,
+                       &u_trace_submission_data->kgsl.timestamp_bo);
+   u_trace_submission_data->kgsl.timestamp_bo = {};
+   mtx_unlock(&queue->device->kgsl_profiling_mutex);
+}
+
+#if HAVE_PERFETTO
+static void
+kgsl_profiling_end_perfetto_submit(struct kgsl_profiling *profiling,
+                                   struct tu_queue *queue)
+{
+   struct tu_perfetto_clocks clocks = {};
+   tu_perfetto_end_submit(queue, queue->device->submit_count,
+                          profiling->start_ts, &clocks);
+}
+#endif
+
 static VkResult
 kgsl_queue_submit(struct tu_queue *queue, void *_submit,
                   struct vk_sync_wait *waits, uint32_t wait_count,
@@ -1556,8 +1616,10 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
    struct tu_kgsl_queue_submit *submit =
       static_cast<struct tu_kgsl_queue_submit *>(_submit);
 
+   struct kgsl_profiling profiling = {};
 #if HAVE_PERFETTO
-   uint64_t start_ts = tu_perfetto_begin_submit();
+   if (u_trace_submission_data)
+      profiling.start_ts = tu_perfetto_begin_submit();
 #endif
 
    if (submit->commands.size == 0 && submit->bind_cmds.size == 0) {
@@ -1649,33 +1711,11 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
    assert(wait_sync.state != KGSL_SYNCOBJ_STATE_UNSIGNALED); // Would wait forever
 
    if (u_trace_submission_data) {
-      mtx_lock(&queue->device->kgsl_profiling_mutex);
-      result =
-         tu_suballoc_bo_alloc(&u_trace_submission_data->kgsl.timestamp_bo, &queue->device->kgsl_profiling_suballoc,
-                              sizeof(struct kgsl_cmdbatch_profiling_buffer), 4);
-      mtx_unlock(&queue->device->kgsl_profiling_mutex);
+      result = kgsl_profiling_alloc(&profiling, queue, u_trace_submission_data);
       if (result != VK_SUCCESS) {
          kgsl_syncobj_destroy(&wait_sync);
          return result;
       }
-   }
-
-   struct kgsl_command_object profile_obj = { 0 };
-
-   struct kgsl_cmdbatch_profiling_buffer *profiling_buffer = NULL;
-   if (u_trace_submission_data) {
-      struct tu_suballoc_bo *bo = &u_trace_submission_data->kgsl.timestamp_bo;
-
-      profile_obj = (struct kgsl_command_object) {
-         .offset = bo->iova - bo->bo->iova,
-         .gpuaddr = bo->bo->iova,
-         .size = sizeof(struct kgsl_cmdbatch_profiling_buffer),
-         .flags = KGSL_OBJLIST_MEMOBJ | KGSL_OBJLIST_PROFILE,
-         .id = bo->bo->gem_handle,
-      };
-      profiling_buffer =
-         static_cast<struct kgsl_cmdbatch_profiling_buffer *>(tu_suballoc_bo_map(bo));
-      memset(profiling_buffer, 0, sizeof(*profiling_buffer));
    }
 
    struct kgsl_cmd_syncpoint_timestamp ts;
@@ -1738,10 +1778,10 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
          .context_id = queue->msm_queue_id,
       };
 
-      if (profiling_buffer) {
+      if (profiling.cmd_obj.size) {
          req.flags |= KGSL_CMDBATCH_PROFILING;
-         req.objlist = reinterpret_cast<uintptr_t>(&profile_obj);
-         req.objsize = sizeof(profile_obj);
+         req.objlist = reinterpret_cast<uintptr_t>(&profiling.cmd_obj);
+         req.objsize = sizeof(struct kgsl_command_object);
          req.numobjs = 1;
       }
 
@@ -1750,7 +1790,7 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
 
       const int error = errno;
       /* EPROTO - Device faulted since the last check. */
-      profiling_submitted = profiling_buffer && (ret == 0 || error == EPROTO);
+      profiling_submitted = profiling.cmd_obj.size && (ret == 0 || error == EPROTO);
       if (ret) {
          kgsl_syncobj_destroy(&wait_sync);
          result = vk_device_set_lost(&queue->device->vk, "submit failed: %s\n", strerror(error));
@@ -1800,11 +1840,8 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
    }
 
 #if HAVE_PERFETTO
-   if (profiling_buffer) {
-      struct tu_perfetto_clocks clocks = { 0 };
-      tu_perfetto_end_submit(queue, queue->device->submit_count,
-                             start_ts, &clocks);
-   }
+   if (u_trace_submission_data)
+      kgsl_profiling_end_perfetto_submit(&profiling, queue);
 #endif
 
    kgsl_syncobj_destroy(&wait_sync);
@@ -1823,13 +1860,8 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
    }
 
 fail_submit:
-   if (result != VK_SUCCESS && u_trace_submission_data && !profiling_submitted) {
-      mtx_lock(&queue->device->kgsl_profiling_mutex);
-      tu_suballoc_bo_free(&queue->device->kgsl_profiling_suballoc,
-                          &u_trace_submission_data->kgsl.timestamp_bo);
-      u_trace_submission_data->kgsl.timestamp_bo = {};
-      mtx_unlock(&queue->device->kgsl_profiling_mutex);
-   }
+   if (result != VK_SUCCESS && u_trace_submission_data && !profiling_submitted)
+      kgsl_profiling_free(&profiling, queue, u_trace_submission_data);
 
    return result;
 }
