@@ -1685,6 +1685,9 @@ system_value("per_primitive_stride_ir3", 1)
 # System values for freedreno task shaders.
 system_value("mesh_count_base_ir3", 1, bit_sizes=[64])
 
+# Base address of turnip's mesh shading ring.
+system_value("mesh_ring_ir3", 2)
+
 # System values for freedreno compute shaders.
 system_value("subgroup_id_shift_ir3", 1)
 

@@ -349,6 +349,12 @@ template <chip CHIP>
 void
 tu6_emit_shared_consts_enable(struct tu_crb &crb, bool shared_consts_enable);
 
+void
+tu6_emit_dynamic_offset(struct tu_cs *cs,
+                        const struct ir3_shader_variant *xs,
+                        const struct tu_shader *shader,
+                        const struct tu_program_state *program);
+
 template <chip CHIP>
 void
 tu6_emit_vpc(struct tu_cs *cs,
