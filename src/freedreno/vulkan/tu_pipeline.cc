@@ -722,7 +722,7 @@ tu6_emit_prim_varying_map(struct tu_cs *cs,
          }
          offset = sink_offset;
       } else {
-         offset = loc * 4;
+         offset = (loc - start_loc) * 4;
       }
 
       if (slot == VARYING_SLOT_LAYER)
@@ -758,8 +758,7 @@ tu6_emit_prim_varying_map(struct tu_cs *cs,
                                             .startvaryid4pa = start_loc,
                                             .vpcpafetchen = num_locs != 0));
       tu_cs_emit_regs(cs, PC_PA_CNTL(CHIP,
-                                     .mesh_primiden = producer->mesh.per_prim_varyings_written &
-                                     VARYING_BIT_PRIMITIVE_ID));
+                                     .mesh_primiden = num_locs != 0));
    }
 }
 
@@ -984,6 +983,9 @@ tu6_emit_vpc(struct tu_cs *cs,
     */
    if (linkage.cnt == 0)
       ir3_link_add(&linkage, 0, 0, 0x1, linkage.max_loc);
+
+   if (per_prim && fs && fs->per_prim_count)
+      assert(linkage.max_loc <= fs->per_prim_start);
 
    tu6_emit_vpc_varying_modes<CHIP>(cs, fs, last_shader);
 
