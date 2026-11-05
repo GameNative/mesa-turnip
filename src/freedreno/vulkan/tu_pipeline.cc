@@ -914,22 +914,20 @@ tu6_emit_vpc(struct tu_cs *cs,
    uint32_t pointsize_loc = 0xff, position_loc = 0xff, layer_loc = 0xff, view_loc = 0xff;
    uint32_t shading_rate_loc = 0xff;
 
-   if (!per_prim) {
-      if (layer_regid != regid(63, 0)) {
-         layer_loc = linkage.max_loc;
-         ir3_link_add(&linkage, VARYING_SLOT_LAYER, layer_regid, 0x1, linkage.max_loc);
-      }
+   if (layer_regid != regid(63, 0)) {
+      layer_loc = linkage.max_loc;
+      ir3_link_add(&linkage, VARYING_SLOT_LAYER, layer_regid, 0x1, linkage.max_loc);
+   }
 
-      if (view_regid != regid(63, 0)) {
-         view_loc = linkage.max_loc;
-         ir3_link_add(&linkage, VARYING_SLOT_VIEWPORT, view_regid, 0x1, linkage.max_loc);
-      }
+   if (view_regid != regid(63, 0)) {
+      view_loc = linkage.max_loc;
+      ir3_link_add(&linkage, VARYING_SLOT_VIEWPORT, view_regid, 0x1, linkage.max_loc);
+   }
 
-      if (shading_rate_regid != regid(63, 0)) {
-         shading_rate_loc = linkage.max_loc;
-         ir3_link_add(&linkage, VARYING_SLOT_PRIMITIVE_SHADING_RATE,
-                      shading_rate_regid, 0x1, linkage.max_loc);
-      }
+   if (shading_rate_regid != regid(63, 0)) {
+      shading_rate_loc = linkage.max_loc;
+      ir3_link_add(&linkage, VARYING_SLOT_PRIMITIVE_SHADING_RATE,
+                   shading_rate_regid, 0x1, linkage.max_loc);
    }
 
    unsigned extra_pos = 0;

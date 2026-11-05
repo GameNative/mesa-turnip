@@ -1466,9 +1466,9 @@ ir3_link_shaders(struct ir3_shader_linkage *l,
          continue;
 
       if (fs->inputs[j].per_prim)
-         k = -1;
-      else
-         k = ir3_find_output(vs, (gl_varying_slot)fs->inputs[j].slot);
+         continue;
+
+      k = ir3_find_output(vs, (gl_varying_slot)fs->inputs[j].slot);
 
       if (fs->inputs[j].slot == VARYING_SLOT_PRIMITIVE_ID) {
          l->primid_loc = fs->inputs[j].inloc;
