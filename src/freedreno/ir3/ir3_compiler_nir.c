@@ -5167,7 +5167,6 @@ setup_frag_inputs(struct ir3_context *ctx)
 {
    /* Per-primitive varyings go after normal varyings. */
    ctx->so->per_prim_start = util_bitcount64(non_per_prim_inputs(ctx)) * 4;
-   ctx->so->per_prim_count = util_bitcount64(per_prim_inputs(ctx)) * 4;
 }
 
 static unsigned
@@ -5264,6 +5263,9 @@ setup_input(struct ir3_context *ctx, nir_intrinsic_instr *intr)
 
       so->inputs[n].inloc = 4 * n;
       so->varying_in = MAX2(so->varying_in, 4 * n + 4);
+      if (so->inputs[n].per_prim)
+         so->per_prim_count = MAX2(so->per_prim_count,
+                                   idx + ncomp - so->per_prim_start);
    } else {
       struct ir3_instruction *input = NULL;
 

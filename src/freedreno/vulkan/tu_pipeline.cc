@@ -705,17 +705,24 @@ tu6_emit_prim_varying_map(struct tu_cs *cs,
    
    unsigned start_loc = consumer ? consumer->per_prim_start : 0;
    unsigned num_locs = consumer ? consumer->per_prim_count : 0;
-   unsigned sink_loc = 0xff;
+   /* Align the stride to 16 bytes so that if the FS only reads some of the components of the last varying but the mesh
+    * shader writes extra components there is still space to write them.
+    */
+   unsigned buffer_stride = align(num_locs, 4) * 4;
+   unsigned sink_offset = ~0;
    unsigned index = 0;
    u_foreach_bit64 (slot, producer->mesh.per_prim_varyings_written) {
       unsigned loc = consumer ? ir3_find_input_loc(consumer, (gl_varying_slot)slot) : 0xff;
+      unsigned offset;
       if (loc == 0xff) {
          /* Reserve an extra vec4 as a sink for the unused output. */
-         if (sink_loc == 0xff) {
-            sink_loc = start_loc + num_locs;
-            num_locs += 4;
+         if (sink_offset == ~0) {
+            sink_offset = buffer_stride;
+            buffer_stride += 16;
          }
-         loc = sink_loc;
+         offset = sink_offset;
+      } else {
+         offset = loc * 4;
       }
 
       if (slot == VARYING_SLOT_LAYER)
@@ -725,11 +732,11 @@ tu6_emit_prim_varying_map(struct tu_cs *cs,
       else if (slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE)
          per_prim_out->writes_shading_rate = true;
 
-      map.location[index] = (loc - start_loc) * sizeof(uint32_t);
+      map.location[index] = offset;
       index++;
    }
 
-   map.buffer_stride = per_prim_out->buffer_stride = num_locs * sizeof(uint32_t);
+   map.buffer_stride = per_prim_out->buffer_stride = buffer_stride;
 
    /* A7XX TODO: Emit data via sub_cs instead of NOP */
    unsigned size = 4 + index;
@@ -750,6 +757,9 @@ tu6_emit_prim_varying_map(struct tu_cs *cs,
       tu_cs_emit_regs(cs, VPC_PA_CNTL(CHIP, .numtotalpavar = num_locs,
                                             .startvaryid4pa = start_loc,
                                             .vpcpafetchen = num_locs != 0));
+      tu_cs_emit_regs(cs, PC_PA_CNTL(CHIP,
+                                     .mesh_primiden = producer->mesh.per_prim_varyings_written &
+                                     VARYING_BIT_PRIMITIVE_ID));
    }
 }
 

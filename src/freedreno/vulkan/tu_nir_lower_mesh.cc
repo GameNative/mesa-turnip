@@ -347,12 +347,15 @@ lower_mesh_intrinsic(nir_builder *b, nir_instr *instr, void *_state)
           */
          if (b->shader->info.mesh.primitive_type == MESA_PRIM_POINTS) {
             store_val = nir_vec3(b, store_val, nir_imm_intN_t(b, 0, 16), store_val);
+            write_mask = BITSET_MASK(3);
          }
          /* If we aren't writing builtin output, set the builtin outputs to 0 here. This allows us to skip initializing
           * them at SetMeshOutputs time.
           */
-         if (!(b->shader->info.per_primitive_outputs & BUILTIN_OUTPUTS))
+         if (!(b->shader->info.per_primitive_outputs & BUILTIN_OUTPUTS)) {
+            write_mask |= BITSET_BIT(store_val->num_components);
             store_val = nir_pad_vector_imm_int(b, store_val, 0, store_val->num_components + 1);
+         }
 
          ptr_base = nir_load_index_base_ir3(b);
          ptr_offset = nir_imm_int(b, 0);
