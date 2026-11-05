@@ -4,6 +4,7 @@
  */
 
 #include "tu_shader.h"
+#include "ir3/ir3_nir.h"
 #include "nir/nir_builder.h"
 
 /* Both mesh and task shaders process workgroups in "chunks" small enough so that everything fits in GMEM and always
@@ -138,24 +139,34 @@ filter_task_intrinsic(const nir_instr *instr, UNUSED const void *_state)
           intrin->intrinsic == nir_intrinsic_launch_mesh_workgroups;
 }
 
+static bool
+lower_payload_mem(nir_shader *nir)
+{
+   bool progress = nir_lower_vars_to_explicit_types(nir, nir_var_mem_task_payload, glsl_get_natural_size_align_bytes);
+   progress |= nir_lower_explicit_io(nir, nir_var_mem_task_payload, nir_address_format_32bit_offset);
+   return progress;
+}
+
 bool
 tu_nir_lower_task(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-
-   const nir_lower_task_shader_options task_options = {};
-   bool progress = nir_lower_task_shader(nir, task_options);
 
    /* Lower workgroup index to a linear ID, which will then get lowered to the HW workgroup index plus the chunk offset.
     */
    const nir_lower_compute_system_values_options options = {
       .lower_workgroup_id_to_index = true,
    };
-   progress |= nir_lower_compute_system_values(nir, &options);
+   bool progress = nir_lower_compute_system_values(nir, &options);
+
+   progress |= lower_payload_mem(nir);
+
+   const nir_lower_task_shader_options task_options = {};
+   progress |= nir_lower_task_shader(nir, task_options);
 
    progress |= nir_shader_lower_instructions(nir, filter_task_intrinsic, lower_task_intrinsic, NULL);
 
-   return nir_progress(progress, impl, nir_metadata_control_flow);
+   return nir_progress(progress, impl, nir_metadata_none);
 }
 
 struct mesh_state {
@@ -179,6 +190,131 @@ get_mesh_vis_stride(nir_shader *shader)
 
 /* These per-primitive outputs are written to different buffers from the normal varying buffers. */
 #define SPECIAL_OUTPUTS (VARYING_BIT_CULL_PRIMITIVE | VARYING_BIT_PRIMITIVE_INDICES)
+
+/* These per-primitive outputs can be read by the fragment shader, so they can be written to the normal varying buffer,
+ * but also we need pack the value into the last index of the primitive to tell the HW what to do. The format is the
+ * following:
+ *
+ * bits 0-3: viewport
+ * bits 4-7: shading rate
+ * bits 8-15: layer
+ */
+#define BUILTIN_OUTPUTS (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT | VARYING_BIT_PRIMITIVE_SHADING_RATE)
+
+/* Initialize the last index of all primitives, which contains the builtin outputs, to 0. There are two cases:
+ * 
+ * 1. If there are fewer primitives than invocations, we can have each invocation write to its corresponding primitive
+ *    but need to skip some invocations.
+ * 2. If there are more primitives than invocations, the N invocations clear the first N primitives and then each
+ *    invocation advances by N until we hit case 1 above.
+ */
+static void
+init_builtin_outputs(nir_builder *b, nir_def *meshlet_idx)
+{
+   nir_def *ptr_base = nir_load_index_base_ir3(b);
+   unsigned prim_stride = tu_mesh_indices_per_prim(b->shader->info.mesh.primitive_type) * sizeof(uint16_t);
+   unsigned meshlet_stride = prim_stride * b->shader->info.mesh.max_primitives_out;
+
+   nir_def *ptr_offset = nir_umul24(b, meshlet_idx, nir_imm_int(b, meshlet_stride));
+   ptr_offset = nir_iadd(b, ptr_offset, nir_umul24(b, nir_load_local_invocation_index(b), nir_imm_int(b, prim_stride)));
+
+   unsigned remaining_prim_count = b->shader->info.mesh.max_primitives_out;
+   unsigned invocations = b->shader->info.workgroup_size[0] * b->shader->info.workgroup_size[1] *
+      b->shader->info.workgroup_size[2];
+
+   unsigned const_offset = 0;
+   while (remaining_prim_count > invocations) {
+      nir_store_global_offset(b, nir_imm_intN_t(b, 0, 16), ptr_base, ptr_offset,
+                              .base = const_offset + prim_stride - sizeof(uint16_t),
+                              .align_mul = 2);
+      const_offset += prim_stride * invocations;
+      remaining_prim_count -= invocations;
+   }
+
+   nir_if *elected = NULL;
+   if (remaining_prim_count < invocations) {
+      elected = nir_push_if(b, nir_ult_imm(b, nir_load_local_invocation_id(b), remaining_prim_count));
+   }
+
+   {
+      nir_store_global_offset(b, nir_imm_intN_t(b, 0, 16), ptr_base, ptr_offset,
+                              .base = const_offset + prim_stride - sizeof(uint16_t),
+                              .align_mul = 2);
+   }
+
+   if (elected)
+      nir_pop_if(b, elected);
+}
+
+/* Emulate 16-bit atomic.or with a 32-bit atomic. */
+static void
+atomic_or_16bit(nir_builder *b, nir_def *ptr, nir_def *val)
+{
+   val = nir_u2u32(b, val);
+   nir_if *nif = nir_push_if(b, nir_test_mask(b, ptr, 0x2));
+   {
+      nir_global_atomic(b, 32, nir_iand_imm(b, ptr, ~0x2ull), nir_ishl_imm(b, val, 16),
+                        .atomic_op = nir_atomic_op_ior);
+   }
+   nir_push_else(b, nif);
+   {
+      nir_global_atomic(b, 32, ptr, val,
+                        .atomic_op = nir_atomic_op_ior);
+   }
+   nir_pop_if(b, nif);
+}
+
+static void
+set_builtin_output(nir_builder *b, nir_def *meshlet_idx, nir_def *array_idx, gl_varying_slot slot, nir_def *value)
+{
+   nir_def *ptr_base = nir_load_index_base_ir3(b);
+   unsigned prim_stride = tu_mesh_indices_per_prim(b->shader->info.mesh.primitive_type) * sizeof(uint16_t);
+   unsigned meshlet_stride = prim_stride * b->shader->info.mesh.max_primitives_out;
+
+   nir_def *ptr_offset = nir_umul24(b, meshlet_idx, nir_imm_int(b, meshlet_stride));
+   ptr_offset = nir_iadd(b, ptr_offset, nir_umul24(b, array_idx, nir_imm_int(b, prim_stride)));
+
+   unsigned offset;
+   switch (slot) {
+   case VARYING_SLOT_VIEWPORT:
+      offset = 0;
+      break;
+   case VARYING_SLOT_PRIMITIVE_SHADING_RATE:
+      offset = 4;
+      break;
+   case VARYING_SLOT_LAYER:
+      offset = 8;
+      break;
+   default:
+      UNREACHABLE("bad slot");
+   }
+
+   value = nir_u2u16(b, value);
+   value = nir_ishl_imm(b, value, offset);
+   nir_def *ptr = nir_iadd(b, ptr_base, nir_u2u64(b, nir_iadd_imm(b, ptr_offset, prim_stride - sizeof(uint16_t))));
+
+   /* OR in the value. */
+   atomic_or_16bit(b, ptr, value);
+}
+
+static void
+init_meshlet_vis(nir_builder *b, nir_def *meshlet_idx)
+{
+   unsigned stride = get_mesh_vis_stride(b->shader);
+   nir_def *ptr_base = nir_load_mesh_vis_base_ir3(b);
+   nir_def *offset = nir_umul24(b, meshlet_idx, nir_imm_int(b, stride));
+   
+   /* Initialize meshlet visibility to all ones */
+   for (unsigned dword = 0; dword * 4 < stride; dword += 4) {
+      nir_def *ones = nir_imm_int(b, ~0);
+      nir_def *ones_src[4] = { ones, ones, ones, ones };
+      unsigned components = MIN2(4, stride * 4  - dword);
+      nir_def *ones_vec = nir_vec(b, ones_src, components);
+      nir_store_global_offset(b, ones_vec, ptr_base, offset,
+                              .base = dword * 4,
+                              .align_mul = 4);
+   }
+}
 
 static nir_def *
 lower_mesh_intrinsic(nir_builder *b, nir_instr *instr, void *_state)
@@ -205,13 +341,22 @@ lower_mesh_intrinsic(nir_builder *b, nir_instr *instr, void *_state)
 
       if (sem.location == VARYING_SLOT_PRIMITIVE_INDICES) {
          store_val = nir_u2u16(b, store_val);
-         /* There is an extra index for each primitive type. Add a zero at the end.
-          * TODO: What is this for?
+
+         /* Points are emulated as triangles, so there are an extra two indices. The blob seems to set index 1 to 0 and
+          * index 2 to the point index again.
           */
-         store_val = nir_pad_vector_imm_int(b, store_val, 0, store_val->num_components + 1);
+         if (b->shader->info.mesh.primitive_type == MESA_PRIM_POINTS) {
+            store_val = nir_vec3(b, store_val, nir_imm_intN_t(b, 0, 16), store_val);
+         }
+         /* If we aren't writing builtin output, set the builtin outputs to 0 here. This allows us to skip initializing
+          * them at SetMeshOutputs time.
+          */
+         if (!(b->shader->info.per_primitive_outputs & BUILTIN_OUTPUTS))
+            store_val = nir_pad_vector_imm_int(b, store_val, 0, store_val->num_components + 1);
+
          ptr_base = nir_load_index_base_ir3(b);
          ptr_offset = nir_imm_int(b, 0);
-         unsigned prim_stride = tu_mesh_vertices_per_prim(b->shader->info.mesh.primitive_type) * sizeof(uint16_t);
+         unsigned prim_stride = tu_mesh_indices_per_prim(b->shader->info.mesh.primitive_type) * sizeof(uint16_t);
          meshlet_stride = nir_imm_int(b, prim_stride * b->shader->info.mesh.max_primitives_out);
          array_stride = nir_imm_int(b, prim_stride);
          const_offset = 0;
@@ -267,6 +412,10 @@ lower_mesh_intrinsic(nir_builder *b, nir_instr *instr, void *_state)
          array_stride = nir_load_per_primitive_stride_ir3(b);
          meshlet_stride = nir_umul24(b, nir_load_per_primitive_stride_ir3(b),
                                      nir_imm_int(b, b->shader->info.mesh.max_primitives_out));
+
+         if (BITFIELD64_BIT(sem.location) & BUILTIN_OUTPUTS) {
+            set_builtin_output(b, meshlet_idx, arr_index, (gl_varying_slot)sem.location, store_val);
+         }
       }
 
       ptr_offset = nir_iadd(b, ptr_offset, nir_umul24(b, arr_index, array_stride));
@@ -279,32 +428,18 @@ lower_mesh_intrinsic(nir_builder *b, nir_instr *instr, void *_state)
    } else if (intrin->intrinsic == nir_intrinsic_set_vertex_and_primitive_count) {
       nir_def *num_vtx = nir_read_first_invocation(b, intrin->src[0].ssa);
       nir_def *num_prm = nir_read_first_invocation(b, intrin->src[1].ssa);
+      nir_def *meshlet_idx = nir_channel(b, nir_load_workgroup_id(b), 0);
 
       nir_if *if_elected = nir_push_if(b, is_invocation_zero(b));
       {
-         nir_def *meshlet_idx = nir_channel(b, nir_load_workgroup_id(b), 0);
 
          if (b->shader->info.per_primitive_outputs & VARYING_BIT_CULL_PRIMITIVE) {
-            unsigned stride = get_mesh_vis_stride(b->shader);
-            nir_def *ptr_base = nir_load_mesh_vis_base_ir3(b);
-            nir_def *offset = nir_umul24(b, meshlet_idx, nir_imm_int(b, stride));
-            
-            /* Initialize meshlet visibility to all ones */
-            for (unsigned dword = 0; dword * 4 < stride; dword += 4) {
-               nir_def *ones = nir_imm_int(b, ~0);
-               nir_def *ones_src[4] = { ones, ones, ones, ones };
-               unsigned components = MIN2(4, stride * 4  - dword);
-               nir_def *ones_vec = nir_vec(b, ones_src, components);
-               nir_store_global_offset(b, ones_vec, ptr_base, offset,
-                                       .base = dword * 4,
-                                       .align_mul = 4);
-            }
+            init_meshlet_vis(b, meshlet_idx);
          }
 
          /* Set the number of primitives to zero if the number of vertices is zero. */
          nir_def *is_zero = nir_ieq_imm(b, num_vtx, 0);
          num_prm = nir_bcsel(b, is_zero, nir_imm_int(b, 0), num_prm);
-         //num_prm = nir_ishl_imm(b, num_prm, 1);
 
          nir_def *ptr_base = nir_load_prim_count_base_ir3(b);
          nir_store_global_offset(b, num_prm, ptr_base, nir_imul_imm(b, meshlet_idx, 4),
@@ -312,7 +447,10 @@ lower_mesh_intrinsic(nir_builder *b, nir_instr *instr, void *_state)
       }
       nir_pop_if(b, if_elected);
 
-      if (b->shader->info.per_primitive_outputs & VARYING_BIT_CULL_PRIMITIVE) {
+      if (b->shader->info.per_primitive_outputs & BUILTIN_OUTPUTS)
+         init_builtin_outputs(b, meshlet_idx);
+
+      if (b->shader->info.per_primitive_outputs & (VARYING_BIT_CULL_PRIMITIVE | BUILTIN_OUTPUTS)) {
          /* Wait for writes to meshlet visibility to land. */
          nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
                         .memory_scope = SCOPE_WORKGROUP,
@@ -353,7 +491,8 @@ filter_mesh_intrinsic(const nir_instr *instr, UNUSED const void *_state)
    return intrin->intrinsic == nir_intrinsic_store_per_vertex_output ||
           intrin->intrinsic == nir_intrinsic_store_per_primitive_output ||
           intrin->intrinsic == nir_intrinsic_load_workgroup_index ||
-          intrin->intrinsic == nir_intrinsic_set_vertex_and_primitive_count;
+          intrin->intrinsic == nir_intrinsic_set_vertex_and_primitive_count ||
+          intrin->intrinsic == nir_intrinsic_load_task_payload;
 }
 
 static nir_shader *
@@ -416,7 +555,15 @@ tu_nir_lower_mesh(nir_shader *nir, struct tu_shader *tu_shader, nir_shader **pas
    };
    bool progress = nir_lower_compute_system_values(nir, &options);
 
+   progress |= lower_payload_mem(nir);
+
    progress |= nir_shader_lower_instructions(nir, filter_mesh_intrinsic, lower_mesh_intrinsic, &state);
+
+   /* Lower load_invocation_index created when initializing builtin outputs. */
+   const nir_lower_compute_system_values_options options_after = {
+      .lower_local_invocation_index = true,
+   };
+   progress |= nir_lower_compute_system_values(nir, &options_after);
 
    *passthrough_vs_out = create_passthrough_vs(&state, nir);
 

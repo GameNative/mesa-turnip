@@ -688,10 +688,8 @@ tu6_emit_link_map(struct tu_cs *cs,
  * used when emitting VPC state.
  */
 struct tu_per_prim_layout {
-   unsigned layer_loc;
-   unsigned view_loc;
-   unsigned shading_rate_loc;
    unsigned buffer_stride;
+   bool writes_layer, writes_viewport, writes_shading_rate;
 };
 
 template <chip CHIP>
@@ -703,9 +701,7 @@ tu6_emit_prim_varying_map(struct tu_cs *cs,
 {
    struct tu_prim_varying_map map = {};
    
-   per_prim_out->layer_loc = 0xff;
-   per_prim_out->view_loc = 0xff;
-   per_prim_out->shading_rate_loc = 0xff;
+   per_prim_out->writes_layer = per_prim_out->writes_viewport = per_prim_out->writes_shading_rate = false;
    
    unsigned start_loc = consumer ? consumer->per_prim_start : 0;
    unsigned num_locs = consumer ? consumer->per_prim_count : 0;
@@ -714,26 +710,20 @@ tu6_emit_prim_varying_map(struct tu_cs *cs,
    u_foreach_bit64 (slot, producer->mesh.per_prim_varyings_written) {
       unsigned loc = consumer ? ir3_find_input_loc(consumer, (gl_varying_slot)slot) : 0xff;
       if (loc == 0xff) {
-         if (slot == VARYING_SLOT_LAYER || slot == VARYING_SLOT_VIEWPORT ||
-             slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE) {
-            loc = start_loc + num_locs;
-            num_locs++;
-         } else {
-            /* Reserve an extra vec4 as a sink for the unused output. */
-            if (sink_loc == 0xff) {
-               sink_loc = start_loc + num_locs;
-               num_locs += 4;
-            }
-            loc = sink_loc;
+         /* Reserve an extra vec4 as a sink for the unused output. */
+         if (sink_loc == 0xff) {
+            sink_loc = start_loc + num_locs;
+            num_locs += 4;
          }
+         loc = sink_loc;
       }
 
       if (slot == VARYING_SLOT_LAYER)
-         per_prim_out->layer_loc = loc;
+         per_prim_out->writes_layer = true;
       else if (slot == VARYING_SLOT_VIEWPORT)
-         per_prim_out->view_loc = loc;
+         per_prim_out->writes_viewport = true;
       else if (slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE)
-         per_prim_out->shading_rate_loc = loc;
+         per_prim_out->writes_shading_rate = true;
 
       map.location[index] = (loc - start_loc) * sizeof(uint32_t);
       index++;
@@ -914,21 +904,7 @@ tu6_emit_vpc(struct tu_cs *cs,
    uint32_t pointsize_loc = 0xff, position_loc = 0xff, layer_loc = 0xff, view_loc = 0xff;
    uint32_t shading_rate_loc = 0xff;
 
-   if (per_prim) {
-      /* With mesh shaders, these values come from the per-primitive varying space, which is allocated elsewhere.
-       */
-      layer_loc = per_prim->layer_loc;
-      if (layer_loc != 0xff)
-         linkage.max_loc = MAX2(linkage.max_loc, layer_loc + 1);
-
-      view_loc = per_prim->view_loc;
-      if (view_loc != 0xff)
-         linkage.max_loc = MAX2(linkage.max_loc, view_loc + 1);
-
-      shading_rate_loc = per_prim->shading_rate_loc;
-      if (shading_rate_loc != 0xff)
-         linkage.max_loc = MAX2(linkage.max_loc, shading_rate_loc + 1);
-   } else {
+   if (!per_prim) {
       if (layer_regid != regid(63, 0)) {
          layer_loc = linkage.max_loc;
          ir3_link_add(&linkage, VARYING_SLOT_LAYER, layer_regid, 0x1, linkage.max_loc);
@@ -1150,17 +1126,17 @@ tu6_emit_vpc(struct tu_cs *cs,
          crb.add(PC_VS_CNTL(CHIP,
             .stride_in_vpc = COND(last, linkage.max_loc),
             .psize = COND(last, VALIDREG(pointsize_regid)),
-            .layer = COND(last, VALIDREG(layer_regid)),
-            .view = COND(last, VALIDREG(view_regid)),
+            .layer = COND(last, VALIDREG(layer_regid) || (per_prim && per_prim->writes_layer)),
+            .view = COND(last, VALIDREG(view_regid) || (per_prim && per_prim->writes_viewport)),
             .primitive_id = primid,
             .clip_mask = COND(last, clip_cull_mask),
-            .shadingrate = COND(last, VALIDREG(shading_rate_regid)),
+            .shadingrate = COND(last, VALIDREG(shading_rate_regid) || (per_prim && per_prim->writes_shading_rate)),
          ));
          if (per_prim) {
             crb.add(VPC_MESH_CNTL(CHIP, .meshshaderen = true,
-                                         .view = view_loc != 0xff,
-                                         .layer = layer_loc != 0xff,
-                                         .shadingrate = shading_rate_loc != 0xff));
+                                         .view = per_prim->writes_viewport,
+                                         .layer = per_prim->writes_layer,
+                                         .shadingrate = per_prim->writes_shading_rate));
             crb.add(VPC_PA_BUFFER_STRIDE(CHIP, per_prim->buffer_stride));
          } else if (CHIP >= A7XX) {
             crb.add(VPC_MESH_CNTL(CHIP, 0));
@@ -1551,11 +1527,10 @@ get_mesh_prim_type(mesa_prim prim_type)
 {
    switch (prim_type) {
    case MESA_PRIM_TRIANGLES:
+   case MESA_PRIM_POINTS: /* Points are emulated as triangles and converted to points by the rasterizer. */
       return MESH_PT_TRILIST;
    case MESA_PRIM_LINES:
       return MESH_PT_LINELIST;
-   case MESA_PRIM_POINTS:
-      return MESH_PT_POINTLIST;
    default:
       UNREACHABLE("bad prim type");
    }
@@ -1585,7 +1560,7 @@ tu8_emit_mesh_shader_descriptor(struct tu_cs *cs,
    tu_cs_emit(cs, task ? task->state.size : 0);
    tu_cs_emit_qw(cs, mesh->state.iova);
    tu_cs_emit(cs, mesh->state.size);
-   unsigned index_count = mesh->mesh.primitive_count * tu_mesh_vertices_per_prim(mesh->mesh.prim_type);
+   unsigned index_count = mesh->mesh.primitive_count * tu_mesh_indices_per_prim(mesh->mesh.prim_type);
    tu_cs_emit(cs, index_count); /* per meshlet */
    tu_cs_emit(cs, index_count); /* per view */
    tu_cs_emit(cs, mesh->mesh.num_per_vertex_outputs * 16 * mesh->mesh.vertex_count); /* per meshlet */
@@ -1597,9 +1572,9 @@ tu8_emit_mesh_shader_descriptor(struct tu_cs *cs,
    tu_cs_emit(cs, mesh->mesh.vertex_count);
    tu_cs_emit(cs, 0);
    tu_cs_emit(cs, A8XX_MESH_SHADER_17_MESHSHADEREN |
-                  COND(per_prim->layer_loc != 0xff, A8XX_MESH_SHADER_17_LAYER) |
-                  COND(per_prim->view_loc != 0xff, A8XX_MESH_SHADER_17_VIEW) |
-                  COND(per_prim->shading_rate_loc != 0xff, A8XX_MESH_SHADER_17_SHADINGRATE));
+                  COND(per_prim->writes_layer, A8XX_MESH_SHADER_17_LAYER) |
+                  COND(per_prim->writes_viewport, A8XX_MESH_SHADER_17_VIEW) |
+                  COND(per_prim->writes_shading_rate, A8XX_MESH_SHADER_17_SHADINGRATE));
    tu_cs_emit(cs, task ? get_ndrange_0(task->variant) : 0);
    tu_cs_emit(cs, get_ndrange_0(mesh->variant));
    tu_cs_emit_qw(cs, 0); /* task SP_CS_BASE */
@@ -1625,7 +1600,7 @@ tu_mesh_calc_buffer_layout(struct tu_device *dev, struct tu_program_state *prog,
    unsigned max_gmem_chunk_count = dev->physical_device->config_sysmem.mesh_size / MAX2(gmem_per_mesh_stride, 4) /
       A8XX_MESH_SHADER_CTXTS;
 
-   unsigned index_buffer_stride = mesh->mesh.primitive_count * tu_mesh_vertices_per_prim(mesh->mesh.prim_type) * 2;
+   unsigned index_buffer_stride = mesh->mesh.primitive_count * tu_mesh_indices_per_prim(mesh->mesh.prim_type) * 2;
    unsigned prim_count_stride = 4; /* Prim count is one dword per mesh */
    unsigned mesh_vis_stride = mesh->mesh.mesh_vis_stride;
    
@@ -3795,7 +3770,8 @@ tu6_rast_size(struct tu_device *dev,
               bool multiview,
               bool per_view_viewport,
               bool disable_fs,
-              bool fdm)
+              bool fdm,
+              const struct tu_shader *mesh)
 {
    if (CHIP == A6XX && dev->physical_device->info->props.is_a702) {
       return 17;
@@ -3814,7 +3790,8 @@ tu6_emit_rast(struct tu_cs *cs,
               bool multiview,
               bool per_view_viewport,
               bool disable_fs,
-              bool fdm)
+              bool fdm,
+              const struct tu_shader *mesh)
 {
    enum a5xx_line_mode line_mode =
       rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR ?
@@ -3850,6 +3827,11 @@ tu6_emit_rast(struct tu_cs *cs,
                      .vp_clip_code_ignore = 1));
 
    enum a6xx_polygon_mode polygon_mode = tu6_polygon_mode(rs->polygon_mode);
+   
+   /* Mesh shaders emulate points with triangles. */
+   if (mesh && mesh->mesh.prim_type == MESA_PRIM_POINTS) {
+      polygon_mode = POLYMODE6_POINTS;
+   }
 
    tu_cs_emit_regs(cs, VPC_RAST_CNTL(CHIP, polygon_mode));
 
@@ -4390,7 +4372,8 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
                       builder->device->physical_device->info->props.has_hw_multiview,
                    pipeline->program.per_view_viewport,
                    pipeline->disable_fs.disable_fs,
-                   builder->fragment_density_map);
+                   builder->fragment_density_map,
+                   pipeline->shaders[MESA_SHADER_MESH]);
    DRAW_STATE_COND(ds, TU_DYNAMIC_STATE_DS,
               attachments_valid,
               builder->graphics_state.ds,
@@ -4659,13 +4642,15 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
                    cmd->state.dirty & (TU_CMD_DIRTY_SUBPASS |
                                        TU_CMD_DIRTY_FDM |
                                        TU_CMD_DIRTY_PER_VIEW_VIEWPORT |
-                                       TU_CMD_DIRTY_RAST),
+                                       TU_CMD_DIRTY_RAST |
+                                       TU_CMD_DIRTY_MESH),
                    &cmd->vk.dynamic_graphics_state.rs,
                    &cmd->vk.dynamic_graphics_state.vp,
                    hw_multiview,
                    cmd->state.per_view_viewport,
                    cmd->state.disable_fs,
-                   cmd->state.has_fdm);
+                   cmd->state.has_fdm,
+                   cmd->state.shaders[MESA_SHADER_MESH]);
    DRAW_STATE_COND(ds, TU_DYNAMIC_STATE_DS,
               cmd->state.dirty & TU_CMD_DIRTY_SUBPASS,
               &cmd->vk.dynamic_graphics_state.ds,

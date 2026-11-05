@@ -1715,7 +1715,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->maxMeshOutputComponents = 128;
    props->maxMeshOutputVertices = 256;
    props->maxMeshOutputPrimitives = 256; /* limited by max size of meshlet visibility stream */
-   props->maxMeshOutputLayers = UINT32_MAX;
+   props->maxMeshOutputLayers = 256; /* limited by HW output format */
    props->maxMeshMultiviewViewCount = MAX_VIEWS;
    props->meshOutputPerVertexGranularity = 1;
    props->meshOutputPerPrimitiveGranularity = 1;

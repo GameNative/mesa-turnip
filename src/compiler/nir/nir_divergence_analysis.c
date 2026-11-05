@@ -425,6 +425,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_fs_meta_pco:
    case nir_intrinsic_load_chunk_idx_ir3:
    case nir_intrinsic_load_workgroups_per_chunk_ir3:
+   case nir_intrinsic_load_task_payload_base_ir3:
    case nir_intrinsic_load_varying_base_ir3:
    case nir_intrinsic_load_prim_varying_base_ir3:
    case nir_intrinsic_load_index_base_ir3:

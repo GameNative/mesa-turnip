@@ -827,7 +827,7 @@ disasm_a3xx_stat(const uint32_t *dwords, int sizedwords, int level, FILE *out,
    struct isa_decode_options decode_options = {
       .gpu_id = gpu_id,
       .show_errors = true,
-      .max_errors = 5,
+      .max_errors = 100,
       .branch_labels = true,
       .field_cb = disasm_field_cb,
       .pre_instr_cb = disasm_instr_cb,

@@ -5689,6 +5689,7 @@ tu_bind_mesh(struct tu_cmd_buffer *cmd, struct tu_shader *mesh)
       if (!!cmd->state.shaders[MESA_SHADER_MESH] != !!mesh)
          cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS;
       cmd->state.shaders[MESA_SHADER_MESH] = mesh;
+      cmd->state.dirty |= TU_CMD_DIRTY_MESH;
    }
 }
 

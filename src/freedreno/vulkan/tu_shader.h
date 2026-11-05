@@ -320,13 +320,17 @@ tu_shader_destroy(struct tu_device *dev,
                   struct tu_shader *shader);
 
 static inline unsigned
-tu_mesh_vertices_per_prim(mesa_prim prim_type)
+tu_mesh_indices_per_prim(mesa_prim prim_type)
 {
-   /* For some reason, triangles have 4 vertices with an (unused?) vertex in the index buffer. */
-   if (prim_type == MESA_PRIM_TRIANGLES) {
+   switch (prim_type) {
+   case MESA_PRIM_TRIANGLES:
+   case MESA_PRIM_POINTS:
       return 4;
+   case MESA_PRIM_LINES:
+      return 3;
+   default:
+      UNREACHABLE("invalid primitive type");
    }
-   return mesa_vertices_per_prim(prim_type);
 }
 
 #endif /* TU_SHADER_H */

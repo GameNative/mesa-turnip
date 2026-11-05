@@ -3876,6 +3876,9 @@ tu_shader_create(struct tu_device *dev,
    if (nir->info.stage == MESA_SHADER_MESH) {
       nir_shader *passthrough_vs = NULL;
 
+      /* We need to lower primitive shading rate before tu_nir_lower_mesh lowers away the write. */
+      NIR_PASS(_, nir, ir3_nir_lower_primitive_shading_rate);
+
       NIR_PASS(_, nir, tu_nir_lower_mesh, shader, &passthrough_vs);
       shader->passthrough_vs = compile_passthrough_vs(dev, passthrough_vs, executable_info);
    } else if (nir->info.stage == MESA_SHADER_TASK) {
