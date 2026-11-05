@@ -10024,16 +10024,12 @@ tu_CmdDrawMeshTasksEXT(
 
    tu6_draw_common<CHIP>(cmd, cs, false, 0);
 
-   tu_cs_emit_regs(cs, VPC_MESH_CNTL(CHIP, .dword = cmd->state.shaders[MESA_SHADER_MESH]->mesh.vpc_mesh_cntl));
-
    tu_cs_emit_pkt7(cs, CP_AQE_COMMAND, 31);
    tu_cs_emit(cs, CP_AQE_COMMAND_0_OPCODE(AQE_DISPATCH_MESH));
    tu_cs_emit(cs, groupCountX);
    tu_cs_emit(cs, groupCountY);
    tu_cs_emit(cs, groupCountZ);
    tu_emit_mesh_common(cmd, cs);
-
-   tu_cs_emit_regs(cs, VPC_MESH_CNTL(CHIP, .dword = 0));
 }
 TU_GENX(tu_CmdDrawMeshTasksEXT);
 
