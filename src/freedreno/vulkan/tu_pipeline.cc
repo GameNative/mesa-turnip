@@ -2645,7 +2645,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
       dynamic_descriptor_offset += dynamic_descriptor_sizes[i];
    }
 
-   struct tu_per_prim_layout per_prim;
+   struct tu_per_prim_layout per_prim = {};
 
    /* Emit HLSQ_xS_CNTL/HLSQ_SP_xS_CONFIG *first*, before emitting anything
     * else that could depend on that state (like push constants)
@@ -2730,7 +2730,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
       (prog->per_view_viewport &&
        !dev->vk.enabled_features.multiviewPerViewViewports) ||
       prog->per_layer_viewport;
-   prog->writes_shading_rate = last_variant->writes_shading_rate;
+   prog->writes_shading_rate = last_variant->writes_shading_rate || per_prim.writes_shading_rate;
    prog->reads_shading_rate = fs->reads_shading_rate;
 }
 
