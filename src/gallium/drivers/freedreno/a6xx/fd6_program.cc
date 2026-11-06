@@ -642,7 +642,7 @@ emit_vpc(fd_crb &crb, const struct program_builder *b)
    bool do_streamout = (b->last_shader->stream_output.num_outputs > 0);
    ir3_link_shaders(&linkage, b->last_shader,
                     do_streamout ? b->state->fs : b->fs,
-                    true);
+                    true, false);
 
    if (do_streamout)
       ir3_link_stream_out(&linkage, b->last_shader);

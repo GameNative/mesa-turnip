@@ -1827,7 +1827,20 @@ ir3_get_driver_param_info(const nir_shader *shader,
       param_info->offset = IR3_DP_CS(base_group_x);
       break;
    case nir_intrinsic_load_num_workgroups:
-      param_info->offset = IR3_DP_CS(num_work_groups_x);
+      switch (shader->info.stage) {
+      case MESA_SHADER_MESH:
+         param_info->offset = IR3_DP_MESH(num_work_groups_x);
+         break;
+      case MESA_SHADER_TASK:
+         param_info->offset = IR3_DP_TASK(num_work_groups_x);
+         break;
+      case MESA_SHADER_COMPUTE:
+      case MESA_SHADER_KERNEL:
+         param_info->offset = IR3_DP_CS(num_work_groups_x);
+         break;
+      default:
+         UNREACHABLE("unknown stage");
+      }
       break;
    case nir_intrinsic_load_workgroup_size:
       param_info->offset = IR3_DP_CS(local_group_size_x);

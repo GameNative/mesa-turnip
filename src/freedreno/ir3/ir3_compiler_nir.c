@@ -3153,12 +3153,28 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
       }
       create_rpt = true;
       break;
-   case nir_intrinsic_load_num_workgroups:
+   case nir_intrinsic_load_num_workgroups: {
+      unsigned offset;
+      switch (ctx->so->type) {
+      case MESA_SHADER_MESH:
+         offset = IR3_DP_MESH(num_work_groups_x);
+         break;
+      case MESA_SHADER_TASK:
+         offset = IR3_DP_TASK(num_work_groups_x);
+         break;
+      case MESA_SHADER_COMPUTE:
+      case MESA_SHADER_KERNEL:
+         offset = IR3_DP_CS(num_work_groups_x);
+         break;
+      default:
+         UNREACHABLE("unknown stage");
+      }
       for (int i = 0; i < dest_components; i++) {
-         dst[i] = create_driver_param(ctx, IR3_DP_CS(num_work_groups_x) + i);
+         dst[i] = create_driver_param(ctx, offset + i);
       }
       create_rpt = true;
       break;
+   }
    case nir_intrinsic_load_workgroup_size:
       for (int i = 0; i < dest_components; i++) {
          dst[i] = create_driver_param(ctx, IR3_DP_CS(local_group_size_x) + i);
@@ -5136,20 +5152,24 @@ emit_function(struct ir3_context *ctx, nir_function_impl *impl)
    }
 }
 
+/* For fragment shaders linked against mesh shaders, we have to order the
+ * outputs as follows:
+ *
+ * 1. Normal per-vertex varyings.
+ * 2. Special builtin varyings, like gl_Layer, which are written as part of the
+ *    extra index in the mesh shader and then parsed by the hardware and filled
+ *    in automatically by the hardware for the fragment shader.
+ * 3. Per-primitive varyings. This includes gl_PrimitiveID, which is implicitly
+ *    per-primitive when read in the FS.
+ */
 static uint64_t
 per_prim_inputs(struct ir3_context *ctx)
 {
-   /* Some builtin inputs can be used with or without mesh shaders, and when
-    * used with mesh-shaders are implicitly converted to per-primitive inputs.
-    * Always consider them per-primitive so that it just works when compiling FS
-    * and mesh separately.
+   /* PrimitiveID is a normal output in the mesh shader which gets passed as a
+    * per-primitive varying, even if it's not marked per-primitive in the FS.
     */
-   const uint64_t per_prim_builtins =
-      VARYING_BIT_VIEWPORT | VARYING_BIT_LAYER |
-      VARYING_BIT_PRIMITIVE_SHADING_RATE | VARYING_BIT_PRIMITIVE_ID;
-   
    return ctx->s->info.per_primitive_inputs |
-      (ctx->s->info.inputs_read & per_prim_builtins);
+      (ctx->s->info.inputs_read & VARYING_BIT_PRIMITIVE_ID);
 }
 
 static uint64_t
@@ -5163,12 +5183,21 @@ non_per_prim_inputs(struct ir3_context *ctx)
       ~per_prim_builtins;
 }
 
+static uint64_t
+builtin_per_prim_inputs(struct ir3_context *ctx)
+{
+   return ctx->s->info.inputs_read &
+           (VARYING_BIT_VIEWPORT | VARYING_BIT_LAYER |
+            VARYING_BIT_PRIMITIVE_SHADING_RATE);
+}
+
 static void
 setup_frag_inputs(struct ir3_context *ctx)
 {
    /* Per-primitive varyings go after normal varyings. */
    ctx->so->per_prim_start =
-      (util_bitcount64(non_per_prim_inputs(ctx)) * 4) + 8;
+      (util_bitcount64(non_per_prim_inputs(ctx)) + 1 +
+       util_bitcount64(builtin_per_prim_inputs(ctx))) * 4;
 }
 
 static unsigned
@@ -5176,14 +5205,20 @@ input_loc(struct ir3_context *ctx, nir_intrinsic_instr *intr,
           unsigned offset)
 {
    unsigned slot = nir_intrinsic_io_semantics(intr).location + offset;
-   if (intr->intrinsic == nir_intrinsic_load_per_primitive_input ||
-       (ctx->so->type == MESA_SHADER_FRAGMENT &&
-        (slot == VARYING_SLOT_VIEWPORT || slot == VARYING_SLOT_LAYER ||
-         slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE))) {
-      return util_bitcount64(non_per_prim_inputs(ctx)) + 2 +
-         util_bitcount64(per_prim_inputs(ctx) & BITFIELD64_MASK(slot));
-   } else if (ctx->so->type == MESA_SHADER_FRAGMENT) {
-      return util_bitcount64(non_per_prim_inputs(ctx) & BITFIELD64_MASK(slot));
+   if (ctx->so->type == MESA_SHADER_FRAGMENT) {
+      if (intr->intrinsic == nir_intrinsic_load_per_primitive_input ||
+          slot == VARYING_SLOT_PRIMITIVE_ID) {
+         return util_bitcount64(non_per_prim_inputs(ctx)) + 1 +
+            util_bitcount64(builtin_per_prim_inputs(ctx)) +
+            util_bitcount64(per_prim_inputs(ctx) & BITFIELD64_MASK(slot));
+      }
+      else if (slot == VARYING_SLOT_VIEWPORT || slot == VARYING_SLOT_LAYER ||
+               slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE) {
+         return util_bitcount64(non_per_prim_inputs(ctx)) + 1 +
+            util_bitcount64(builtin_per_prim_inputs(ctx) & BITFIELD64_MASK(slot));
+      } else {
+         return util_bitcount64(non_per_prim_inputs(ctx) & BITFIELD64_MASK(slot));
+      }
    } else {
       return nir_intrinsic_base(intr) + offset;
    }
@@ -5254,7 +5289,14 @@ setup_input(struct ir3_context *ctx, nir_intrinsic_instr *intr)
 
       so->inputs[n].bary = true;
       so->inputs[n].per_prim = intr->intrinsic ==
-         nir_intrinsic_load_per_primitive_input;
+         nir_intrinsic_load_per_primitive_input &&
+         /* These varyings are not loaded through the per-primitive buffer like
+          * "normal" per-primitive varyings, so don't count them against
+          * per_prim_count below.
+          */
+         slot != VARYING_SLOT_LAYER &&
+         slot != VARYING_SLOT_VIEWPORT &&
+         slot != VARYING_SLOT_PRIMITIVE_SHADING_RATE;
       unsigned idx = (n * 4) + frac;
       struct ir3_instruction_rpt instr =
          create_frag_input(ctx, coord, idx, ncomp);
@@ -5265,7 +5307,7 @@ setup_input(struct ir3_context *ctx, nir_intrinsic_instr *intr)
 
       so->inputs[n].inloc = 4 * n;
       so->varying_in = MAX2(so->varying_in, 4 * n + 4);
-      if (so->inputs[n].per_prim)
+      if (so->inputs[n].per_prim || slot == VARYING_SLOT_PRIMITIVE_ID)
          so->per_prim_count = MAX2(so->per_prim_count,
                                    idx + ncomp - so->per_prim_start);
    } else {

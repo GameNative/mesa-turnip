@@ -4045,6 +4045,7 @@ tu_link_shaders(struct tu_device *dev,
       if (shaders[i]) {
          link_shaders[link_shaders_count++] = shaders[i];
       }
+
    }
 
    nir_opt_varyings_bulk(link_shaders, link_shaders_count, true, UINT32_MAX,
@@ -4080,6 +4081,36 @@ tu6_get_tessmode(const struct nir_shader *shader)
    }
 }
 
+static bool
+lower_intrin_per_prim(nir_builder *b, nir_intrinsic_instr *intr, void *unused)
+{
+   if (intr->intrinsic != nir_intrinsic_load_input)
+      return false;
+
+   unsigned slot = nir_intrinsic_io_semantics(intr).location;
+   if (slot != VARYING_SLOT_PRIMITIVE_ID &&
+       slot != VARYING_SLOT_VIEWPORT &&
+       slot != VARYING_SLOT_LAYER &&
+       slot != VARYING_SLOT_PRIMITIVE_SHADING_RATE)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *def = nir_load_per_primitive_input(b, 1, 32, intr->src[0].ssa,
+                                               .base = nir_intrinsic_base(intr),
+                                               .component = nir_intrinsic_component(intr),
+                                               .dest_type = nir_intrinsic_dest_type(intr),
+                                               .io_semantics = nir_intrinsic_io_semantics(intr));
+   nir_def_replace(&intr->def, def);
+   b->shader->info.per_primitive_inputs |= BITFIELD64_BIT(slot);
+   return true;
+}
+
+static bool
+tu_nir_lower_fs_per_prim(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, lower_intrin_per_prim, nir_metadata_control_flow, NULL);
+}
+
 VkResult
 tu_compile_shaders(struct tu_device *device,
                    VkPipelineCreateFlags2KHR pipeline_flags,
@@ -4095,7 +4126,7 @@ tu_compile_shaders(struct tu_device *device,
                    VkPipelineCreationFeedback *stage_feedbacks)
 {
    struct ir3_shader_key ir3_key = {};
-   struct tu_shader_info info[MESA_SHADER_STAGES] = {};
+   struct tu_shader_info info[MESA_SHADER_MESH_STAGES] = {};
    VkResult result = VK_SUCCESS;
    void *mem_ctx = ralloc_context(NULL);
 
@@ -4159,6 +4190,15 @@ tu_compile_shaders(struct tu_device *device,
       tu_lower_nir(device, nir[stage], &keys[stage], &ir3_key, &info[stage]);
 
       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
+   }
+
+   if (nir[MESA_SHADER_FRAGMENT] && nir[MESA_SHADER_MESH]) {
+      /* Some variables are implicitly per-primitive when used with
+       * mesh->fragment stages and this can't be determined with only the
+       * FS. nir_opt_varyings relies on inputs and outputs agreeing on
+       * per-primitive.
+       */
+      NIR_PASS(_, nir[MESA_SHADER_FRAGMENT], tu_nir_lower_fs_per_prim);
    }
 
    tu_link_shaders(device, nir, MESA_SHADER_MESH_STAGES);

@@ -136,9 +136,9 @@ struct ir3_driver_params_mesh {
    uint64_t primitive_count_base;
    uint64_t mesh_vis_base;
    uint32_t task_id;
-   uint32_t wgcount_x;
-   uint32_t wgcount_y;
-   uint32_t wgcount_z;
+   uint32_t num_work_groups_x;
+   uint32_t num_work_groups_y;
+   uint32_t num_work_groups_z;
    uint32_t padding;
    uint32_t varying_size;
    uint32_t primitive_varying_size;
@@ -156,9 +156,9 @@ struct ir3_driver_params_task {
    uint32_t tasks_per_chunk;
    uint64_t mesh_count_base;
    uint64_t task_payload_base;
-   uint32_t wgcount_x;
-   uint32_t wgcount_y;
-   uint32_t wgcount_z;
+   uint32_t num_work_groups_x;
+   uint32_t num_work_groups_y;
+   uint32_t num_work_groups_z;
 };
 #define IR3_DP_TASK(name) dword_offsetof(struct ir3_driver_params_task, name)
 
@@ -1437,7 +1437,8 @@ ir3_link_add(struct ir3_shader_linkage *l, uint8_t slot, uint8_t regid_,
 static inline void
 ir3_link_shaders(struct ir3_shader_linkage *l,
                  const struct ir3_shader_variant *vs,
-                 const struct ir3_shader_variant *fs, bool pack_vs_out)
+                 const struct ir3_shader_variant *fs, bool pack_vs_out,
+                 bool is_mesh)
 {
    /* On older platforms, varmask isn't programmed at all, and it appears
     * that the hardware generates a mask of used VPC locations using the VS
@@ -1465,7 +1466,18 @@ ir3_link_shaders(struct ir3_shader_linkage *l,
       if (fs->inputs[j].inloc >= fs->total_in)
          continue;
 
-      if (fs->inputs[j].per_prim)
+      /* Per-primitive inputs, including builtin inputs that are implicitly
+       * per-primitive when used with a mesh shader, are not considered part of
+       * VPC and should not be counted against VPC_XS_CNTL::STRIDE_IN_VPC. It
+       * seems we can freely overlap them with output-only varyings like
+       * position/pointsize.
+       */
+      if (is_mesh &&
+          (fs->inputs[j].per_prim ||
+           fs->inputs[j].slot == VARYING_SLOT_PRIMITIVE_ID ||
+           fs->inputs[j].slot == VARYING_SLOT_LAYER ||
+           fs->inputs[j].slot == VARYING_SLOT_VIEWPORT ||
+           fs->inputs[j].slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE))
          continue;
 
       k = ir3_find_output(vs, (gl_varying_slot)fs->inputs[j].slot);
