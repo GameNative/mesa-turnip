@@ -3871,12 +3871,41 @@ static const enum mesa_vk_dynamic_graphics_state tu_prim_mode_sysmem_state[] = {
    MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE,
 };
 
+static bool
+tu_pipeline_has_static_feedback(const struct tu_pipeline *pipeline, VkPipelineCreateFlags2KHR pipeline_flags)
+{
+   if (TU_DEBUG(RAST_ORDER))
+      return true;
+
+   /* VK_EXT_rasterization_order_attachment_access. */
+   if (pipeline->output.raster_order_attachment_access)
+      return true;
+   if (pipeline->ds.raster_order_attachment_access)
+      return true;
+
+   /* VK_EXT_attachment_feedback_loop_layout. */
+   if (vk_pipeline_flags_feedback_loops(pipeline_flags) != 0)
+      return true;
+
+   return false;
+}
+
+static bool
+tu_fs_reads_dynamic_feedback_input(struct tu_cmd_buffer *cmd, const struct tu_shader *fs)
+{
+   u_foreach_bit (idx, fs->fs.dynamic_input_attachments_used) {
+      if (tu_dynamic_input_attachment_feedback_aspects(cmd, fs, idx))
+         return true;
+   }
+   return false;
+}
+
 template <chip CHIP>
 static unsigned
 tu6_prim_mode_sysmem_size(struct tu_device *dev,
-                          struct tu_shader *fs,
                           bool raster_order_attachment_access,
                           VkImageAspectFlags feedback_loops,
+                          bool dynamic_input_feedback,
                           bool *sysmem_single_prim_mode)
 {
    return 2;
@@ -3885,9 +3914,9 @@ tu6_prim_mode_sysmem_size(struct tu_device *dev,
 template <chip CHIP>
 static void
 tu6_emit_prim_mode_sysmem(struct tu_cs *cs,
-                          struct tu_shader *fs,
                           bool raster_order_attachment_access,
                           VkImageAspectFlags feedback_loops,
+                          bool dynamic_input_feedback,
                           bool *sysmem_single_prim_mode)
 {
    /* VK_EXT_rasterization_order_attachment_access:
@@ -3908,7 +3937,7 @@ tu6_emit_prim_mode_sysmem(struct tu_cs *cs,
     */
    enum a6xx_single_prim_mode sysmem_prim_mode =
       (raster_order_attachment_access || feedback_loops ||
-       fs->fs.dynamic_input_attachments_used) ?
+       dynamic_input_feedback) ?
       FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH;
 
    if (sysmem_prim_mode == FLUSH_PER_OVERLAP_AND_OVERWRITE)
@@ -4197,13 +4226,19 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
           VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT);
    }
    if (!builder->device->physical_device->info->props.has_coherent_ubwc_flag_caches) {
+      const bool fs_uses_dynamic_inputs = pipeline->shaders[MESA_SHADER_FRAGMENT] &&
+                                          pipeline->shaders[MESA_SHADER_FRAGMENT]->fs.dynamic_input_attachments_used;
+      const bool static_feedback = tu_pipeline_has_static_feedback(pipeline, builder->graphics_state.pipeline_flags);
+
+      pipeline->prim_order.sysmem_single_prim_mode = static_feedback;
+
       DRAW_STATE_COND(prim_mode_sysmem,
                       TU_DYNAMIC_STATE_PRIM_MODE_SYSMEM,
-                      has_raster_order_state,
-                      pipeline->shaders[MESA_SHADER_FRAGMENT],
+                      has_raster_order_state && !fs_uses_dynamic_inputs,
                       pipeline->output.raster_order_attachment_access ||
                       pipeline->ds.raster_order_attachment_access,
                       vk_pipeline_flags_feedback_loops(builder->graphics_state.pipeline_flags),
+                      false,
                       &pipeline->prim_order.sysmem_single_prim_mode);
    }
 
@@ -4465,11 +4500,12 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
                       TU_DYNAMIC_STATE_PRIM_MODE_SYSMEM,
                       cmd->state.dirty & (TU_CMD_DIRTY_RAST_ORDER |
                                           TU_CMD_DIRTY_FEEDBACK_LOOPS |
-                                          TU_CMD_DIRTY_FS),
-                      cmd->state.shaders[MESA_SHADER_FRAGMENT],
+                                          TU_CMD_DIRTY_FS |
+                                          TU_CMD_DIRTY_DYNAMIC_FEEDBACK),
                       cmd->state.raster_order_attachment_access,
                       cmd->vk.dynamic_graphics_state.feedback_loops |
                       cmd->state.pipeline_feedback_loops,
+                      tu_fs_reads_dynamic_feedback_input(cmd, cmd->state.shaders[MESA_SHADER_FRAGMENT]),
                       &cmd->state.rp.sysmem_single_prim_mode);
    }
 #undef DRAW_STATE
