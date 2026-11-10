@@ -5196,7 +5196,7 @@ setup_frag_inputs(struct ir3_context *ctx)
 {
    /* Per-primitive varyings go after normal varyings. */
    ctx->so->per_prim_start =
-      (util_bitcount64(non_per_prim_inputs(ctx)) + 1 +
+      (util_bitcount64(non_per_prim_inputs(ctx)) +
        util_bitcount64(builtin_per_prim_inputs(ctx))) * 4;
 }
 
@@ -5208,13 +5208,13 @@ input_loc(struct ir3_context *ctx, nir_intrinsic_instr *intr,
    if (ctx->so->type == MESA_SHADER_FRAGMENT) {
       if (intr->intrinsic == nir_intrinsic_load_per_primitive_input ||
           slot == VARYING_SLOT_PRIMITIVE_ID) {
-         return util_bitcount64(non_per_prim_inputs(ctx)) + 1 +
+         return util_bitcount64(non_per_prim_inputs(ctx)) +
             util_bitcount64(builtin_per_prim_inputs(ctx)) +
             util_bitcount64(per_prim_inputs(ctx) & BITFIELD64_MASK(slot));
       }
       else if (slot == VARYING_SLOT_VIEWPORT || slot == VARYING_SLOT_LAYER ||
                slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE) {
-         return util_bitcount64(non_per_prim_inputs(ctx)) + 1 +
+         return util_bitcount64(non_per_prim_inputs(ctx)) +
             util_bitcount64(builtin_per_prim_inputs(ctx) & BITFIELD64_MASK(slot));
       } else {
          return util_bitcount64(non_per_prim_inputs(ctx) & BITFIELD64_MASK(slot));
