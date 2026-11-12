@@ -881,6 +881,10 @@ tu6_emit_vpc(struct tu_cs *cs,
    if (fs)
       ir3_link_shaders(&linkage, last_shader, fs, true);
 
+   /* Position/etc. comes after per-primitive varyings and must be aligned to 4 if there are any. */
+   if (per_prim && fs->per_prim_count)
+      linkage.max_loc = align(linkage.max_loc, 4);
+
    if (last_shader->stream_output.num_outputs)
       ir3_link_stream_out(&linkage, last_shader);
 

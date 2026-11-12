@@ -780,6 +780,19 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
          const_allocs->consts[IR3_CONST_ALLOC_PUSH_CONSTS].offset_vec4);
       return true;
 
+   case nir_intrinsic_load_draw_id:
+      if (b->shader->info.stage == MESA_SHADER_MESH || b->shader->info.stage == MESA_SHADER_TASK) {
+         nir_def *load =
+            nir_load_const_ir3(b, 1, 32,
+                               nir_imm_int(b, 0),
+                               .base =
+                                 const_allocs->consts[IR3_CONST_ALLOC_MESH_DRIVER_PARAMS].offset_vec4 * 4);
+
+         nir_def_replace(&instr->def, load);
+         return true;
+      }
+      return false;
+
    case nir_intrinsic_load_vulkan_descriptor:
       lower_load_vulkan_descriptor(b, instr);
       return true;
@@ -1543,6 +1556,24 @@ shader_uses_push_consts(nir_shader *shader)
    return false;
 }
 
+static void
+lower_mesh_driver_params(nir_shader *shader, const struct ir3_const_allocations *const_allocs)
+{
+   nir_function_impl *preamble = nir_shader_get_preamble(shader);
+   nir_builder _b = nir_builder_at(nir_before_impl(preamble));
+   nir_builder *b = &_b;
+
+   uint32_t offset_vec4 = const_allocs->consts[IR3_CONST_ALLOC_MESH_DRIVER_PARAMS].offset_vec4 * 4;
+   nir_copy_push_const_to_uniform_ir3(
+      b, nir_imm_int(b, offset_vec4),
+      .base = TU_MESH_TASK_DRAW_ID / 4,
+      .range = 1);
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_progress(true, impl, nir_metadata_none);
+   }
+}
+
 static bool
 tu_lower_io(nir_shader *shader, struct tu_device *dev,
             struct tu_shader *tu_shader,
@@ -1578,6 +1609,17 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
       }
       ir3_alloc_driver_params(const_allocs, &num_driver_params, dev->compiler,
                               shader->info.stage);
+   }
+
+   bool progress = false;
+
+   if (shader->info.stage == MESA_SHADER_MESH ||
+       shader->info.stage == MESA_SHADER_TASK) {
+      if (BITSET_TEST(shader->info.system_values_read, SYSTEM_VALUE_DRAW_ID)) {
+         ir3_const_alloc(const_allocs, IR3_CONST_ALLOC_MESH_DRIVER_PARAMS, 1, 1);
+         lower_mesh_driver_params(shader, const_allocs);
+         progress = true;
+      }
    }
 
    if (shader->info.stage == MESA_SHADER_TASK) {
@@ -1736,7 +1778,6 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
       .const_allocs = const_allocs,
    };
 
-   bool progress = false;
    if (const_state->num_inline_ubos) {
       progress |= nir_shader_intrinsics_pass(shader, lower_inline_ubo,
                                                nir_metadata_none,
