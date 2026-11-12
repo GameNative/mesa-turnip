@@ -2504,16 +2504,25 @@ tu6_emit_xs_constants(
 template <chip CHIP>
 static void
 tu6_emit_cs_config(struct tu_cs *cs,
+                   mesa_shader_stage stage,
                    const struct ir3_shader_variant *v,
                    const struct tu_pvtmem_config *pvtmem,
                    uint64_t binary_iova)
 {
    bool shared_consts_enable =
       ir3_const_state(v)->push_consts_type == IR3_PUSH_CONSTS_SHARED;
+   bool is_mesh_task = stage == MESA_SHADER_MESH || stage == MESA_SHADER_TASK;
 
    with_crb (cs) {
       /* A6XX: SP_UPDATE_CNTL must happen before HLSQ_SHARED_CONSTS(), see tu6_emit_program_config */
-      crb.add(SP_UPDATE_CNTL(CHIP, .cs_state = true, .cs_uav = true,
+      /* With mesh and task shaders, the AQE emits a direct CP_LOAD_STATE6 packet after this IB. From observation, it
+       * seems that SP_UPDATE_CNTL::FS_STATE can invalidate CP_LOAD_STATE6, so we need to invalidate gfx state here,
+       * before the CP_LOAD_STATE6 executes, instead of in the draw state as per usual.
+       */
+      crb.add(SP_UPDATE_CNTL(CHIP, .vs_state = is_mesh_task, .hs_state = is_mesh_task,
+                             .ds_state = is_mesh_task, .gs_state = is_mesh_task,
+                             .fs_state = is_mesh_task,
+                             .cs_state = true, .cs_uav = true, .gfx_uav = is_mesh_task,
                              .cs_shared_const = CHIP == A6XX));
 
       tu6_emit_shared_consts_enable<CHIP>(crb, shared_consts_enable);
@@ -2583,6 +2592,16 @@ tu6_emit_cs_config(struct tu_cs *cs,
                                  : WORKITEMRASTORDER_TILED));
 
       crb.add(SP_CS_HYSTERESIS(CHIP, 0)); // Sometimes is 0x08000000
+
+      /* Normally we set SP_CS_NDRANGE_0 at dispatch time with the other registers, as that is more efficient. But for
+       * mesh/task the AQE expects us to set it ourselves.
+       */
+      if (is_mesh_task) {
+         crb.add(SP_CS_NDRANGE_0(CHIP, .kerneldim = 3,
+                                 .localsizex = v->local_size[0] - 1,
+                                 .localsizey = v->local_size[1] - 1,
+                                 .localsizez = v->local_size[2] - 1));
+      }
    }
 }
 
@@ -3160,17 +3179,7 @@ tu6_emit_variant(struct tu_cs *cs,
                  bool passthrough_vs)
 {
    if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_MESH || stage == MESA_SHADER_TASK) {
-      tu6_emit_cs_config<CHIP>(cs, xs, pvtmem_config, binary_iova);
-      /* Normally we set SP_CS_NDRANGE_0 with the other registers, as that is more efficient. But for mesh/task the AQE
-       * expects us to set it ourselves.
-       */
-      if (stage == MESA_SHADER_MESH || stage == MESA_SHADER_TASK) {
-         tu_cs_emit_regs(cs,
-                         SP_CS_NDRANGE_0(CHIP, .kerneldim = 3,
-                                                 .localsizex = xs->local_size[0] - 1,
-                                                 .localsizey = xs->local_size[1] - 1,
-                                                 .localsizez = xs->local_size[2] - 1));
-      }
+      tu6_emit_cs_config<CHIP>(cs, stage, xs, pvtmem_config, binary_iova);
       return;
    }
 

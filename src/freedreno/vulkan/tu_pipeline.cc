@@ -1477,10 +1477,17 @@ tu6_emit_program_config(struct tu_cs *cs,
     * context), and the pending load writes the old shared consts into its const space. So
     * SP_UPDATE_CNTL must happen before HLSQ_SHARED_CONSTS.
     */
-   crb.add(SP_UPDATE_CNTL(CHIP, .vs_state = true, .hs_state = true,
-                          .ds_state = true, .gs_state = true,
-                          .fs_state = true, .gfx_uav = true,
-                          .gfx_shared_const = CHIP == A6XX));
+   const struct tu_shader *mesh = shaders[MESA_SHADER_MESH];
+
+   /* With mesh and task shaders the draw states are executed as part of CP_EXEC_CS, and writing SP_UPDATE_CNTL may
+    * invalidate direct CP_LOAD_STATE6 emitted by the AQE beforehand. See tu6_emit_cs_config().
+    */
+   if (!mesh) {
+      crb.add(SP_UPDATE_CNTL(CHIP, .vs_state = true, .hs_state = true,
+                             .ds_state = true, .gs_state = true,
+                             .fs_state = true, .gfx_uav = true,
+                             .gfx_shared_const = CHIP == A6XX));
+   }
 
    tu6_emit_shared_consts_enable<CHIP>(crb, shared_consts_enable);
 
@@ -1489,7 +1496,6 @@ tu6_emit_program_config(struct tu_cs *cs,
    const struct ir3_shader_variant *ds = variants[MESA_SHADER_TESS_EVAL];
    const struct ir3_shader_variant *gs = variants[MESA_SHADER_GEOMETRY];
    const struct ir3_shader_variant *fs = variants[MESA_SHADER_FRAGMENT];
-   const struct tu_shader *mesh = shaders[MESA_SHADER_MESH];
 
    tu6_emit_xs_config<CHIP>(crb, { .vs = vs, .hs = hs, .ds = ds, .gs = gs, .fs = fs });
 
