@@ -1437,8 +1437,7 @@ ir3_link_add(struct ir3_shader_linkage *l, uint8_t slot, uint8_t regid_,
 static inline void
 ir3_link_shaders(struct ir3_shader_linkage *l,
                  const struct ir3_shader_variant *vs,
-                 const struct ir3_shader_variant *fs, bool pack_vs_out,
-                 bool is_mesh)
+                 const struct ir3_shader_variant *fs, bool pack_vs_out)
 {
    /* On older platforms, varmask isn't programmed at all, and it appears
     * that the hardware generates a mask of used VPC locations using the VS
@@ -1466,19 +1465,13 @@ ir3_link_shaders(struct ir3_shader_linkage *l,
       if (fs->inputs[j].inloc >= fs->total_in)
          continue;
 
-      /* Per-primitive inputs, including builtin inputs that are implicitly
-       * per-primitive when used with a mesh shader, are not considered part of
-       * VPC and should not be counted against VPC_XS_CNTL::STRIDE_IN_VPC. It
-       * seems we can freely overlap them with output-only varyings like
-       * position/pointsize.
+      /* TODO per-primitive inputs don't necessarily have to be in the link map
+       * and don't have to count against VPC_VS_CNTL::STRIDE_IN_VPC. However
+       * they can't overlap with VS-only outputs like Position/PointSize. If we
+       * link mesh and FS beforehand, we can reserve space for these outputs,
+       * put per-primitive varyings after them, and then avoid putting them in
+       * the link map here.
        */
-      if (is_mesh &&
-          (fs->inputs[j].per_prim ||
-           fs->inputs[j].slot == VARYING_SLOT_PRIMITIVE_ID ||
-           fs->inputs[j].slot == VARYING_SLOT_LAYER ||
-           fs->inputs[j].slot == VARYING_SLOT_VIEWPORT ||
-           fs->inputs[j].slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE))
-         continue;
 
       k = ir3_find_output(vs, (gl_varying_slot)fs->inputs[j].slot);
 

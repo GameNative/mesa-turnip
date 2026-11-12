@@ -287,7 +287,7 @@ link_vs(const struct fd5_emit *emit, const struct stage *s, struct vs_link *vl)
    if (streams_out(s) && emit->binning_pass)
       link_fs = emit->prog->fs;
    memset(vl, 0, sizeof(*vl));
-   ir3_link_shaders(l, s[VS].v, link_fs, true, false);
+   ir3_link_shaders(l, s[VS].v, link_fs, true);
    memcpy(vl->varmask, l->varmask, sizeof(vl->varmask));
 
    vl->clip0_loc = l->clip0_loc;

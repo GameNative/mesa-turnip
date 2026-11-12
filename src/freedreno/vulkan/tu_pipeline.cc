@@ -879,7 +879,7 @@ tu6_emit_vpc(struct tu_cs *cs,
       .clip1_loc = 0xff,
    };
    if (fs)
-      ir3_link_shaders(&linkage, last_shader, fs, true, !!per_prim);
+      ir3_link_shaders(&linkage, last_shader, fs, true);
 
    if (last_shader->stream_output.num_outputs)
       ir3_link_stream_out(&linkage, last_shader);
