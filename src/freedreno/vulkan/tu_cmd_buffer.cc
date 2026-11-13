@@ -8372,7 +8372,7 @@ tu_fs_reads_dynamic_ds_input_attachment(struct tu_cmd_buffer *cmd,
    if (depth_att == MESA_VK_ATTACHMENT_UNUSED)
       return false;
    unsigned depth_idx = (depth_att == MESA_VK_ATTACHMENT_NO_INDEX) ? 0 : depth_att + TU_DYN_INPUT_ATT_OFFSET;
-   return fs->fs.dynamic_input_attachments_used & (1u << depth_idx);
+   return tu_dynamic_input_attachment_feedback_aspects(cmd, fs, depth_idx) & VK_IMAGE_ASPECT_DEPTH_BIT;
 }
 
 template <chip CHIP>
@@ -8900,7 +8900,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
    }
 
    bool dirty_lrz =
-      (dirty & (TU_CMD_DIRTY_LRZ | TU_CMD_DIRTY_DISABLE_FS)) ||
+      (dirty & (TU_CMD_DIRTY_LRZ | TU_CMD_DIRTY_DISABLE_FS | TU_CMD_DIRTY_DYNAMIC_FEEDBACK)) ||
       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
                   MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) ||
       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
