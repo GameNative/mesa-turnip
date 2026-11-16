@@ -10085,9 +10085,7 @@ tu_CmdDrawMeshTasksIndirectCountEXT(
    uint64_t count_iova = count_buf->vk.device_address + countBufferOffset;
 
    for (uint32_t i = 0; i < maxDrawCount; i++, iova += stride) {
-      tu_cs_emit_regs(cs, SP_SHARED_CONSTANT_GFX_REG(CHIP, TU_MESH_TASK_DRAW_ID / 4, i));
-
-      tu_cs_reserve_space(cs, 7 + 1 + 31);
+      tu_cs_reserve_space(cs, 7 + 1 + 2 + 31);
 
       tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
       tu_cs_emit_qw(cs, global_iova(cmd, always_one));
@@ -10096,9 +10094,11 @@ tu_CmdDrawMeshTasksIndirectCountEXT(
       tu_cs_emit(cs, 1); /* dword count */
 
       /* if (i - *count_iova < (1u << 31)) { ... } */
-      tu_cs_emit_pkt7(cs, CP_NOP, 31);
+      tu_cs_emit_pkt7(cs, CP_NOP, 2 + 31);
       
       /* } else { ... */
+      tu_cs_emit_regs(cs, SP_SHARED_CONSTANT_GFX_REG(CHIP, TU_MESH_TASK_DRAW_ID / 4, i));
+
       tu_cs_emit_pkt7(cs, CP_AQE_COMMAND, 30);
       tu_cs_emit(cs, CP_AQE_COMMAND_0_OPCODE(AQE_DISPATCH_MESH_INDIRECT));
       tu_cs_emit_qw(cs, iova);

@@ -234,7 +234,7 @@ init_builtin_index_outputs(nir_builder *b, nir_def *meshlet_idx)
 
    nir_if *elected = NULL;
    if (remaining_prim_count < invocations) {
-      elected = nir_push_if(b, nir_ult_imm(b, nir_load_local_invocation_id(b), remaining_prim_count));
+      elected = nir_push_if(b, nir_ult_imm(b, nir_load_local_invocation_index(b), remaining_prim_count));
    }
 
    {
@@ -506,6 +506,9 @@ create_passthrough_vs(const struct mesh_state *state, nir_shader *shader)
       nir_builder_init_simple_shader(MESA_SHADER_VERTEX, shader->options, "passthrough VS (%s)", shader->info.name);
    nir_builder *b = &_b;
    memcpy(b->shader->info.source_blake3, shader->info.source_blake3, sizeof(shader->info.source_blake3));
+
+   b->shader->info.clip_distance_array_size = shader->info.clip_distance_array_size;
+   b->shader->info.cull_distance_array_size = shader->info.cull_distance_array_size;
 
    for (unsigned i = 0; i < state->num_per_vertex_outputs; i++) {
       if (!state->per_vertex_outputs[i].num_components)

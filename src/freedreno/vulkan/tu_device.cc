@@ -1712,6 +1712,10 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->maxMeshWorkGroupSize[1] = props->maxComputeWorkGroupSize[1];
    props->maxMeshWorkGroupSize[2] = props->maxComputeWorkGroupSize[2];
    props->maxMeshSharedMemorySize = props->maxComputeSharedMemorySize;
+   /* The actual limit is determined by what will fit in GMEM, but larger sizes will lead to terrible performance. */
+   props->maxMeshOutputMemorySize = 32768;
+   props->maxMeshPayloadAndSharedMemorySize = props->maxMeshSharedMemorySize + props->maxTaskPayloadSize;
+   props->maxMeshPayloadAndOutputMemorySize = props->maxMeshOutputMemorySize + props->maxTaskPayloadSize;
    props->maxMeshOutputComponents = 128;
    props->maxMeshOutputVertices = 256;
    props->maxMeshOutputPrimitives = 256; /* limited by max size of meshlet visibility stream */
