@@ -5222,6 +5222,18 @@ input_loc(struct ir3_context *ctx, nir_intrinsic_instr *intr)
    }
 }
 
+static unsigned
+num_inputs(struct ir3_context *ctx)
+{
+   if (ctx->so->type == MESA_SHADER_FRAGMENT) {
+      return util_bitcount64(non_per_prim_inputs(ctx)) +
+         util_bitcount64(builtin_per_prim_inputs(ctx)) +
+         util_bitcount64(per_prim_inputs(ctx));
+   } else {
+      return ctx->s->num_inputs;
+   }
+}
+
 static void
 setup_input(struct ir3_context *ctx, nir_intrinsic_instr *intr)
 {
@@ -5645,9 +5657,9 @@ emit_instructions(struct ir3_context *ctx)
    nir_function_impl *fxn = nir_shader_get_entrypoint(ctx->s);
 
    if (uses_load_input(ctx->so)) {
-      ctx->so->inputs_count = ctx->s->num_inputs;
+      ctx->so->inputs_count = num_inputs(ctx);
       compile_assert(ctx, ctx->so->inputs_count < ARRAY_SIZE(ctx->so->inputs));
-      ctx->ninputs = ctx->s->num_inputs * 4;
+      ctx->ninputs = ctx->so->inputs_count * 4;
       ctx->inputs = rzalloc_array(ctx, struct ir3_instruction *, ctx->ninputs);
    } else {
       ctx->ninputs = 0;
