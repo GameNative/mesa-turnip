@@ -188,6 +188,16 @@ get_mesh_vis_stride(nir_shader *shader)
    return DIV_ROUND_UP(shader->info.mesh.max_primitives_out, 32) * 4;
 }
 
+/* For points, we add an extra driver-internal vertex after the user vertices. Each triangle emitted has its second and
+ * third vertices pointing to this vertex, so that the hardware will discard them.
+ */
+static unsigned
+get_num_vertices(nir_shader *shader)
+{
+   return shader->info.mesh.primitive_type == MESA_PRIM_POINTS ?
+      shader->info.mesh.max_vertices_out + 1 : shader->info.mesh.max_vertices_out;
+}
+
 /* These per-primitive outputs are written to different buffers from the normal varying buffers. */
 #define BUILTIN_BUFFER_OUTPUTS (VARYING_BIT_CULL_PRIMITIVE | VARYING_BIT_PRIMITIVE_INDICES)
 
@@ -344,11 +354,12 @@ lower_mesh_intrinsic(nir_builder *b, nir_instr *instr, void *_state)
       if (sem.location == VARYING_SLOT_PRIMITIVE_INDICES) {
          store_val = nir_u2u16(b, store_val);
 
-         /* Points are emulated as triangles, so there are an extra two indices. The blob seems to set index 1 to 0 and
-          * index 2 to the point index again.
+         /* Points are emulated as triangles, so there are an extra two indices. Set them to the driver-internal vertex
+          * we set up as part of set_vertex_and_primitive_count so that they are discarded by the rasterizer.
           */
          if (b->shader->info.mesh.primitive_type == MESA_PRIM_POINTS) {
-            store_val = nir_vec3(b, store_val, nir_imm_intN_t(b, 0, 16), store_val);
+            nir_def *driver_vertex = nir_imm_intN_t(b, b->shader->info.mesh.max_vertices_out, 16);
+            store_val = nir_vec3(b, store_val, driver_vertex, driver_vertex);
             write_mask = BITSET_MASK(3);
          }
          /* If we aren't writing builtin outputs to the index, set the builtin outputs to 0 here. This allows us to skip
@@ -393,7 +404,7 @@ lower_mesh_intrinsic(nir_builder *b, nir_instr *instr, void *_state)
          ptr_base = nir_load_varying_base_ir3(b);
          ptr_offset = nir_imul_imm(b, base_off_src->ssa, 16);
          array_stride = nir_imm_int(b, vertex_stride);
-         meshlet_stride = nir_imm_int(b, vertex_stride * b->shader->info.mesh.max_vertices_out);
+         meshlet_stride = nir_imm_int(b, vertex_stride * get_num_vertices(b->shader));
          for (unsigned i = 0; i < ARRAY_SIZE(state->per_vertex_outputs); i++) {
             if (state->per_vertex_outputs[i].slot == sem.location) {
                const_offset = (state->per_vertex_outputs[i].dword_offset + component_offset) * 4;
@@ -460,6 +471,34 @@ lower_mesh_intrinsic(nir_builder *b, nir_instr *instr, void *_state)
                         .memory_scope = SCOPE_WORKGROUP,
                         .memory_semantics = (nir_memory_semantics)(NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_AVAILABLE),
                         .memory_modes = nir_var_mem_global);
+      }
+
+      /* In order to emulate points, we create an extra off-screen vertex that the other 2 indices of the triangle point
+       * to. These will be clipped during rasterization. The stores will be immediately lowered by this function
+       * after they are created.
+       */
+      if (b->shader->info.mesh.primitive_type == MESA_PRIM_POINTS) {
+         nir_def *vertex = nir_imm_int(b, b->shader->info.mesh.max_vertices_out);
+         nir_store_per_vertex_output(b, nir_imm_vec4(b, 2., 0., 0., 1.), vertex, nir_imm_int(b, 0),
+                                     .range = 1,
+                                     .write_mask = 0xf,
+                                     .src_type = nir_type_float32,
+                                     .io_semantics = {
+                                       .location = VARYING_SLOT_POS,
+                                       .num_slots = 1,
+                                     });
+
+         /* If point size is written, make sure it's not garbage for the driver-internal vertex. */
+         if (b->shader->info.outputs_written & VARYING_BIT_PSIZ) {
+            nir_store_per_vertex_output(b, nir_imm_float(b, 1.), vertex, nir_imm_int(b, 0),
+                                        .range = 1,
+                                        .write_mask = 0x1,
+                                        .src_type = nir_type_float32,
+                                        .io_semantics = {
+                                          .location = VARYING_SLOT_PSIZ,
+                                          .num_slots = 1,
+                                        });
+         }
       }
 
       return NIR_LOWER_INSTR_PROGRESS_REPLACE;
@@ -548,6 +587,10 @@ tu_nir_lower_mesh(nir_shader *nir, struct tu_shader *tu_shader, nir_shader **pas
 
    uint64_t per_vertex_outputs = nir->info.outputs_written & ~nir->info.per_primitive_outputs;
 
+   /* For points, we always write gl_Position in the extra vertex. */
+   if (nir->info.mesh.primitive_type == MESA_PRIM_POINTS)
+      per_vertex_outputs |= VARYING_BIT_POS;
+
    u_foreach_bit64(slot, per_vertex_outputs) {
       state.per_vertex_outputs[state.num_per_vertex_outputs].dword_offset =
          state.num_per_vertex_outputs * 4;
@@ -585,7 +628,8 @@ tu_nir_lower_mesh(nir_shader *nir, struct tu_shader *tu_shader, nir_shader **pas
    tu_shader->mesh.writes_viewport = nir->info.per_primitive_outputs & VARYING_BIT_VIEWPORT;
    tu_shader->mesh.writes_shading_rate = nir->info.per_primitive_outputs & VARYING_BIT_PRIMITIVE_SHADING_RATE;
    tu_shader->mesh.primitive_count = nir->info.mesh.max_primitives_out;
-   tu_shader->mesh.vertex_count = nir->info.mesh.max_vertices_out;
+   /* For points, we add an extra vertex at the end for emulation. */
+   tu_shader->mesh.vertex_count = get_num_vertices(nir);
    tu_shader->mesh.mesh_vis_stride =
       (nir->info.per_primitive_outputs & VARYING_BIT_CULL_PRIMITIVE) ? get_mesh_vis_stride(nir) : 0;
    tu_shader->mesh.task_payload_stride = get_task_payload_stride(nir);
