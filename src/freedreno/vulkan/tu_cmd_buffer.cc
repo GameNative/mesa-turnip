@@ -1988,10 +1988,10 @@ tu6_emit_sysmem_resolve(struct tu_cmd_buffer *cmd,
    const struct tu_framebuffer *fb = cmd->state.framebuffer;
    const struct tu_image_view *dst = cmd->state.attachments[a];
    const struct tu_image_view *src = cmd->state.attachments[gmem_a];
+   const bool apply_transfer_function = cmd->state.pass->attachments[a].resolve_apply_transfer_function;
 
-   tu_resolve_sysmem<CHIP>(cmd, cs, src, dst, layer_mask, fb->layers,
-                           cmd->state.per_layer_render_area,
-                           cmd->state.render_areas);
+   tu_resolve_sysmem<CHIP>(cmd, cs, src, dst, layer_mask, fb->layers, cmd->state.per_layer_render_area,
+                           cmd->state.render_areas, apply_transfer_function);
 }
 
 template <chip CHIP>
@@ -2055,9 +2055,9 @@ tu6_emit_sysmem_unresolve(struct tu_cmd_buffer *cmd,
    const struct tu_image_view *src = cmd->state.attachments[a];
    const struct tu_image_view *dst = cmd->state.attachments[gmem_a];
 
-   tu_resolve_sysmem<CHIP>(cmd, cs, src, dst, layer_mask, fb->layers,
-                           cmd->state.per_layer_render_area,
-                           cmd->state.render_areas);
+   /* An unresolve is a plain store, so it keeps the image's own format. */
+   tu_resolve_sysmem<CHIP>(cmd, cs, src, dst, layer_mask, fb->layers, cmd->state.per_layer_render_area,
+                           cmd->state.render_areas, true);
 }
 
 template <chip CHIP>
@@ -7349,7 +7349,7 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
       }
    }
 
-   tu_choose_gmem_layout(cmd);
+   tu_choose_gmem_layout<CHIP>(cmd);
 
    /* Note: because this is external, any flushes will happen before draw_cs
     * gets called. However deferred flushes could have to happen later as part
@@ -7567,7 +7567,7 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
       return;
    }
 
-   tu_choose_gmem_layout(cmd);
+   tu_choose_gmem_layout<CHIP>(cmd);
 
    cmd->state.renderpass_cache.pending_flush_bits =
       cmd->state.cache.pending_flush_bits;

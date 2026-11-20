@@ -1054,6 +1054,11 @@ tu_init_renderpass_attachment(struct tu_device *device,
    att->format = pAttachment->format;
    att->samples = samples;
    att->user_att = VK_ATTACHMENT_UNUSED;
+   att->resolve_apply_transfer_function = device->physical_device->info->chip >= A8XX;
+   if (pAttachment->flags & VK_ATTACHMENT_DESCRIPTION_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR)
+      att->resolve_apply_transfer_function = false;
+   else if (pAttachment->flags & VK_ATTACHMENT_DESCRIPTION_RESOLVE_ENABLE_TRANSFER_FUNCTION_BIT_KHR)
+      att->resolve_apply_transfer_function = true;
 
    /* for d32s8, cpp is for the depth image, and
     * att->samples will be used as the cpp for the stencil image
@@ -1431,7 +1436,8 @@ tu_DestroyRenderPass(VkDevice _device,
 }
 
 static void
-tu_setup_dynamic_attachment(struct tu_render_pass_attachment *att,
+tu_setup_dynamic_attachment(struct tu_device *device,
+                            struct tu_render_pass_attachment *att,
                             struct tu_image_view *view,
                             VkSampleCountFlagBits samples)
 {
@@ -1439,6 +1445,7 @@ tu_setup_dynamic_attachment(struct tu_render_pass_attachment *att,
    att->format = view->vk.format;
    att->samples = samples;
    att->user_att = VK_ATTACHMENT_UNUSED;
+   att->resolve_apply_transfer_function = device->physical_device->info->chip >= A8XX;
 
    /* for d32s8, cpp is for the depth image, and
     * att->samples will be used as the cpp for the stencil image
@@ -1554,7 +1561,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
       }
 
       VK_FROM_HANDLE(tu_image_view, view, att_info->imageView);
-      tu_setup_dynamic_attachment(att, view,
+      tu_setup_dynamic_attachment(device, att, view,
                                   static_cast<VkSampleCountFlagBits>(view->image->layout->nr_samples));
 
       if (local_read_concurrent_access) {
@@ -1580,6 +1587,11 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
             att->resolve_views = 0;
          }
          att->will_be_resolved = false;
+         const VkRenderingAttachmentFlagsKHR resolve_flags = vk_get_rendering_attachment_flags(att_info);
+         if (resolve_flags & VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR)
+            att->resolve_apply_transfer_function = false;
+         else if (resolve_flags & VK_RENDERING_ATTACHMENT_RESOLVE_ENABLE_TRANSFER_FUNCTION_BIT_KHR)
+            att->resolve_apply_transfer_function = true;
          attachment_set_ops(device, att, VK_ATTACHMENT_LOAD_OP_NONE,
                             VK_ATTACHMENT_LOAD_OP_NONE,
                             att_info->storeOp,
@@ -1608,8 +1620,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
              att_info->resolveImageView) {
             struct tu_render_pass_attachment *resolve_att = &pass->attachments[a];
             VK_FROM_HANDLE(tu_image_view, resolve_view, att_info->resolveImageView);
-            tu_setup_dynamic_attachment(resolve_att, resolve_view,
-                                        VK_SAMPLE_COUNT_1_BIT);
+            tu_setup_dynamic_attachment(device, resolve_att, resolve_view, VK_SAMPLE_COUNT_1_BIT);
             resolve_att->gmem = false;
             attachment_set_ops(
                device, resolve_att, VK_ATTACHMENT_LOAD_OP_NONE,
@@ -1624,6 +1635,11 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
             } else {
                subpass->resolve_attachments[i].attachment = a++;
                att->will_be_resolved = true;
+               const VkRenderingAttachmentFlagsKHR resolve_flags = vk_get_rendering_attachment_flags(att_info);
+               if (resolve_flags & VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR)
+                  resolve_att->resolve_apply_transfer_function = false;
+               else if (resolve_flags & VK_RENDERING_ATTACHMENT_RESOLVE_ENABLE_TRANSFER_FUNCTION_BIT_KHR)
+                  resolve_att->resolve_apply_transfer_function = true;
                resolve_att->resolve_views = info->viewMask;
                resolve_att->used_views = 0;
                if (pass->subpass_count > 1) {
@@ -1656,8 +1672,8 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
          VK_FROM_HANDLE(tu_image_view, view, common_info->imageView);
 
          struct tu_render_pass_attachment *att = &pass->attachments[a];
-         tu_setup_dynamic_attachment(att, view,
-                                    static_cast<VkSampleCountFlagBits>(view->image->layout->nr_samples));
+         tu_setup_dynamic_attachment(device, att, view,
+                                     static_cast<VkSampleCountFlagBits>(view->image->layout->nr_samples));
 
          if (local_read_concurrent_access) {
             VkImageAspectFlags flags = VK_IMAGE_ASPECT_NONE;
@@ -1740,8 +1756,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
                struct tu_render_pass_attachment *resolve_att = &pass->attachments[a];
                VK_FROM_HANDLE(tu_image_view, resolve_view,
                               common_info->resolveImageView);
-               tu_setup_dynamic_attachment(resolve_att, resolve_view,
-                                           VK_SAMPLE_COUNT_1_BIT);
+               tu_setup_dynamic_attachment(device, resolve_att, resolve_view, VK_SAMPLE_COUNT_1_BIT);
                resolve_att->gmem = false;
                attachment_set_ops(device, resolve_att,
                                   VK_ATTACHMENT_LOAD_OP_DONT_CARE,
@@ -1805,7 +1820,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
       VK_FROM_HANDLE(tu_image_view, view, fdm_info->imageView);
 
       struct tu_render_pass_attachment *att = &pass->attachments[a];
-      tu_setup_dynamic_attachment(att, view, VK_SAMPLE_COUNT_1_BIT);
+      tu_setup_dynamic_attachment(device, att, view, VK_SAMPLE_COUNT_1_BIT);
       pass->fragment_density_map.attachment = a++;
       attachment_set_ops(device, att,
                          VK_ATTACHMENT_LOAD_OP_DONT_CARE,
@@ -1827,7 +1842,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
       VK_FROM_HANDLE(tu_image_view, view, fsr_info->imageView);
 
       struct tu_render_pass_attachment *att = &pass->attachments[a];
-      tu_setup_dynamic_attachment(att, view, VK_SAMPLE_COUNT_1_BIT);
+      tu_setup_dynamic_attachment(device, att, view, VK_SAMPLE_COUNT_1_BIT);
       subpass->fsr_attachment = a++;
       attachment_set_ops(device, att,
                          VK_ATTACHMENT_LOAD_OP_DONT_CARE,
@@ -1872,7 +1887,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
          if (msrtss->rasterizationSamples !=
              static_cast<VkSampleCountFlagBits>(view->image->layout->nr_samples)) {
             struct tu_render_pass_attachment *att = &pass->attachments[a];
-            tu_setup_dynamic_attachment(att, view, msrtss->rasterizationSamples);
+            tu_setup_dynamic_attachment(device, att, view, msrtss->rasterizationSamples);
             uint32_t att_idx = a++;
 
             att->gmem = true;
@@ -1906,7 +1921,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
             if (msrtss->rasterizationSamples !=
                 static_cast<VkSampleCountFlagBits>(view->image->layout->nr_samples)) {
                struct tu_render_pass_attachment *att = &pass->attachments[a];
-               tu_setup_dynamic_attachment(att, view, msrtss->rasterizationSamples);
+               tu_setup_dynamic_attachment(device, att, view, msrtss->rasterizationSamples);
                uint32_t att_idx = a++;
 
                VkAttachmentLoadOp load_op =
@@ -1997,6 +2012,7 @@ tu_setup_dynamic_inheritance(struct tu_cmd_buffer *cmd_buffer,
       att->format = format;
       att->samples = subpass->samples;
       att->user_att = VK_ATTACHMENT_UNUSED;
+      att->resolve_apply_transfer_function = cmd_buffer->device->physical_device->info->chip >= A8XX;
       subpass->color_attachments[i].attachment = a++;
 
       /* conservatively assume that the attachment may be conditionally
@@ -2020,6 +2036,7 @@ tu_setup_dynamic_inheritance(struct tu_cmd_buffer *cmd_buffer,
          depth_format : stencil_format;
       att->samples = subpass->samples;
       att->user_att = VK_ATTACHMENT_UNUSED;
+      att->resolve_apply_transfer_function = cmd_buffer->device->physical_device->info->chip >= A8XX;
       subpass->depth_stencil_attachment.attachment = a++;
       subpass->depth_used = depth_format != VK_FORMAT_UNDEFINED;
       subpass->stencil_used = stencil_format != VK_FORMAT_UNDEFINED;
