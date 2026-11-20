@@ -2668,6 +2668,7 @@ pack_blit_event_clear_value(const VkClearValue *val, enum pipe_format format, ui
 #undef PACK_F
 }
 
+template <chip CHIP>
 static void
 event_blit_setup(struct tu_cs *cs,
                  uint32_t buffer_id,
@@ -2675,8 +2676,9 @@ event_blit_setup(struct tu_cs *cs,
                  enum a6xx_blit_event_type blit_event_type,
                  uint32_t clear_mask)
 {
-   tu_cs_emit_regs(
-      cs, A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(tu_msaa_samples(att->samples)));
+   const bool avg_linear = CHIP >= A8XX && blit_event_type == BLIT_EVENT_STORE && vk_format_is_srgb(att->format);
+
+   tu_cs_emit_regs(cs, A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(.srgb = avg_linear, .samples = tu_msaa_samples(att->samples)));
 
    tu_cs_emit_pkt4(cs, REG_A6XX_RB_RESOLVE_CNTL_0, 1);
    tu_cs_emit(cs, 0);
@@ -2745,7 +2747,7 @@ tu7_generic_layer_clear(struct tu_cmd_buffer *cmd,
    tu_cs_emit_pkt4(cs, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0, 4);
    tu_cs_emit_array(cs, clear_vals, 4);
 
-   event_blit_setup(cs, buffer_id, att, BLIT_EVENT_CLEAR, clear_mask);
+   event_blit_setup<CHIP>(cs, buffer_id, att, BLIT_EVENT_CLEAR, clear_mask);
    event_blit_run<CHIP>(cmd, cs, att, fdl_view, layer, separate_stencil);
 }
 
@@ -5492,8 +5494,7 @@ tu_emit_clear_gmem_attachment(struct tu_cmd_buffer *cmd,
 
    trace_start_gmem_clear(&cmd->rp_trace, cs, cmd, att->format, att->samples);
 
-   tu_cs_emit_regs(cs,
-                   A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(tu_msaa_samples(att->samples)));
+   tu_cs_emit_regs(cs, A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(.samples = tu_msaa_samples(att->samples)));
 
    enum pipe_format format = vk_format_to_pipe_format(att->format);
    for_each_layer(i, layer_mask, layers) {
@@ -6197,7 +6198,7 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
    }
 
    uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(resolve_group, format);
-   event_blit_setup(cs, buffer_id, attachment, blit_event_type, clear_mask);
+   event_blit_setup<CHIP>(cs, buffer_id, attachment, blit_event_type, clear_mask);
 
    const struct fdl6_view *fdl_view = tu_image_view_fdl_view(iview, separate_stencil);
 
