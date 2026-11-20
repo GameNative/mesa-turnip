@@ -7027,6 +7027,7 @@ tu_emit_subpass_begin_sysmem(struct tu_cmd_buffer *cmd)
       tu_cond_exec_end(cs); /* sysmem */
 }
 
+template <chip CHIP>
 static void
 tu7_emit_subpass_clear(struct tu_cmd_buffer *cmd, struct tu_resolve_group *resolve_group)
 {
@@ -7056,8 +7057,7 @@ tu7_emit_subpass_clear(struct tu_cmd_buffer *cmd, struct tu_resolve_group *resol
             tu6_emit_blit_scissor(cmd, cs, 0, false);
             emitted_scissor = true;
          }
-         tu7_generic_clear_attachment(cmd, cs, resolve_group,
-                                      cmd->state.per_layer_render_area, i);
+         tu7_generic_clear_attachment<CHIP>(cmd, cs, resolve_group, cmd->state.per_layer_render_area, i);
       }
    }
 
@@ -7210,7 +7210,7 @@ tu_emit_subpass_begin(struct tu_cmd_buffer *cmd)
    tu_emit_subpass_begin_gmem<CHIP>(cmd, &resolve_group);
    tu_emit_subpass_begin_sysmem<CHIP>(cmd);
    if (cmd->device->physical_device->info->props.has_generic_clear) {
-      tu7_emit_subpass_clear(cmd, &resolve_group);
+      tu7_emit_subpass_clear<CHIP>(cmd, &resolve_group);
    }
 
    tu_emit_resolve_group<CHIP>(cmd, &cmd->draw_cs, &resolve_group);

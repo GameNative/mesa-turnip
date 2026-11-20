@@ -2722,6 +2722,7 @@ event_blit_run(struct tu_cmd_buffer *cmd,
    tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_RESOLVE);
 }
 
+template <chip CHIP>
 static void
 tu7_generic_layer_clear(struct tu_cmd_buffer *cmd,
                         struct tu_cs *cs,
@@ -2745,7 +2746,7 @@ tu7_generic_layer_clear(struct tu_cmd_buffer *cmd,
    tu_cs_emit_array(cs, clear_vals, 4);
 
    event_blit_setup(cs, buffer_id, att, BLIT_EVENT_CLEAR, clear_mask);
-   event_blit_run<A7XX>(cmd, cs, att, fdl_view, layer, separate_stencil);
+   event_blit_run<CHIP>(cmd, cs, att, fdl_view, layer, separate_stencil);
 }
 
 
@@ -4870,6 +4871,7 @@ clear_image_cp_blit(struct tu_cmd_buffer *cmd,
    ops->teardown(cmd, cs);
 }
 
+template <chip CHIP>
 static void
 clear_image_event_blit(struct tu_cmd_buffer *cmd,
                        struct tu_image *image,
@@ -4940,11 +4942,10 @@ clear_image_event_blit(struct tu_cmd_buffer *cmd,
          .baseArrayLayer = range->baseArrayLayer,
          .layerCount = 1,
       };
-      tu_image_view_copy_blit<A7XX>(&dst, image, format, &subresource, 0, false);
+      tu_image_view_copy_blit<CHIP>(&dst, image, format, &subresource, 0, false);
 
       for (uint32_t layer = 0; layer < layer_count; layer++) {
-         event_blit_run<A7XX>(cmd, cs, NULL, &dst, layer,
-                              aspect_mask == VK_IMAGE_ASPECT_STENCIL_BIT);
+         event_blit_run<CHIP>(cmd, cs, NULL, &dst, layer, aspect_mask == VK_IMAGE_ASPECT_STENCIL_BIT);
       }
    }
 }
@@ -4972,7 +4973,7 @@ clear_image(struct tu_cmd_buffer *cmd,
             VkImageAspectFlags aspect_mask)
 {
    if (use_generic_clear_for_image_clear(cmd, image)) {
-      clear_image_event_blit(cmd, image, buffer_id, clear_value, range, aspect_mask);
+      clear_image_event_blit<CHIP>(cmd, image, buffer_id, clear_value, range, aspect_mask);
    } else {
       clear_image_cp_blit<CHIP>(cmd, image, clear_value, range, aspect_mask);
    }
@@ -5658,15 +5659,15 @@ tu_clear_attachments(struct tu_cmd_buffer *cmd,
    tu_cond_exec_end(cs);
 }
 
+template <chip CHIP>
 static void
-tu7_clear_attachment_generic_single_rect(
-   struct tu_cmd_buffer *cmd,
-   struct tu_cs *cs,
-   struct tu_resolve_group *resolve_group,
-   const struct tu_render_pass_attachment *att,
-   const VkClearAttachment *clear_att,
-   uint32_t a,
-   const VkClearRect *rect)
+tu7_clear_attachment_generic_single_rect(struct tu_cmd_buffer *cmd,
+                                         struct tu_cs *cs,
+                                         struct tu_resolve_group *resolve_group,
+                                         const struct tu_render_pass_attachment *att,
+                                         const VkClearAttachment *clear_att,
+                                         uint32_t a,
+                                         const VkClearRect *rect)
 {
    const struct tu_subpass *subpass = cmd->state.subpass;
 
@@ -5715,18 +5716,16 @@ tu7_clear_attachment_generic_single_rect(
 
       if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
          if (clear_att->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
-            uint32_t buffer_id = tu_resolve_group_include_buffer<A7XX>(resolve_group, VK_FORMAT_D32_SFLOAT);
-            tu7_generic_layer_clear(cmd, cs, buffer_id, PIPE_FORMAT_Z32_FLOAT, mask,
-                                    false, layer, value, a);
+            uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(resolve_group, VK_FORMAT_D32_SFLOAT);
+            tu7_generic_layer_clear<CHIP>(cmd, cs, buffer_id, PIPE_FORMAT_Z32_FLOAT, mask, false, layer, value, a);
          }
          if (clear_att->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) {
-            uint32_t buffer_id = tu_resolve_group_include_buffer<A7XX>(resolve_group, VK_FORMAT_S8_UINT);
-            tu7_generic_layer_clear(cmd, cs, buffer_id, PIPE_FORMAT_S8_UINT, mask, true,
-                                    layer, value, a);
+            uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(resolve_group, VK_FORMAT_S8_UINT);
+            tu7_generic_layer_clear<CHIP>(cmd, cs, buffer_id, PIPE_FORMAT_S8_UINT, mask, true, layer, value, a);
          }
       } else {
-         uint32_t buffer_id = tu_resolve_group_include_buffer<A7XX>(resolve_group, att->format);
-         tu7_generic_layer_clear(cmd, cs, buffer_id, format, mask, false, layer, value, a);
+         uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(resolve_group, att->format);
+         tu7_generic_layer_clear<CHIP>(cmd, cs, buffer_id, format, mask, false, layer, value, a);
       }
    }
 
@@ -5734,6 +5733,7 @@ tu7_clear_attachment_generic_single_rect(
       tu_cs_set_writeable(cs, false);
 }
 
+template <chip CHIP>
 static void
 tu_clear_attachments_generic(struct tu_cmd_buffer *cmd,
                              uint32_t attachmentCount,
@@ -5780,14 +5780,14 @@ tu_clear_attachments_generic(struct tu_cmd_buffer *cmd,
          trace_start_generic_clear(&cmd->rp_trace, cs, cmd, att->format,
                                    iview->view.ubwc_enabled, att->samples);
          for (unsigned j = 0; j < rectCount; j++) {
-            tu7_clear_attachment_generic_single_rect(
-               cmd, cs, &resolve_group, att, &pAttachments[i], a, &pRects[j]);
+            tu7_clear_attachment_generic_single_rect<CHIP>(cmd, cs, &resolve_group, att, &pAttachments[i], a,
+                                                           &pRects[j]);
          }
          trace_end_generic_clear(&cmd->rp_trace, cs);
       }
    }
 
-   tu_emit_resolve_group<A7XX>(cmd, cs, &resolve_group);
+   tu_emit_resolve_group<CHIP>(cmd, cs, &resolve_group);
 
    TU_CALLX(cmd->device, tu_flush_for_access)(cmd->device, &cmd->state.renderpass_cache, TU_ACCESS_BLIT_WRITE_GMEM, TU_ACCESS_NONE);
 }
@@ -5816,7 +5816,7 @@ tu_CmdClearAttachments(VkCommandBuffer commandBuffer,
         */
        !(cmd->state.predication_active ||
          cmd->state.gmem_layout == TU_GMEM_LAYOUT_COUNT)) {
-      tu_clear_attachments_generic(cmd, attachmentCount, pAttachments, rectCount, pRects);
+      tu_clear_attachments_generic<CHIP>(cmd, attachmentCount, pAttachments, rectCount, pRects);
    } else {
       tu_clear_attachments<CHIP>(cmd, attachmentCount, pAttachments,
                                  rectCount, pRects);
@@ -5963,6 +5963,7 @@ tu_clear_gmem_attachment(struct tu_cmd_buffer *cmd,
 }
 TU_GENX(tu_clear_gmem_attachment);
 
+template <chip CHIP>
 void
 tu7_generic_clear_attachment(struct tu_cmd_buffer *cmd,
                              struct tu_cs *cs,
@@ -5998,18 +5999,16 @@ tu7_generic_clear_attachment(struct tu_cmd_buffer *cmd,
       }
       if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
          if (att->clear_mask & VK_IMAGE_ASPECT_DEPTH_BIT) {
-            uint32_t buffer_id = tu_resolve_group_include_buffer<A7XX>(resolve_group, VK_FORMAT_D32_SFLOAT);
-            tu7_generic_layer_clear(cmd, cs, buffer_id, PIPE_FORMAT_Z32_FLOAT, mask,
-                                    false, layer, value, a);
+            uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(resolve_group, VK_FORMAT_D32_SFLOAT);
+            tu7_generic_layer_clear<CHIP>(cmd, cs, buffer_id, PIPE_FORMAT_Z32_FLOAT, mask, false, layer, value, a);
          }
          if (att->clear_mask & VK_IMAGE_ASPECT_STENCIL_BIT) {
-            uint32_t buffer_id = tu_resolve_group_include_buffer<A7XX>(resolve_group, VK_FORMAT_S8_UINT);
-            tu7_generic_layer_clear(cmd, cs, buffer_id, PIPE_FORMAT_S8_UINT, mask, true,
-                                    layer, value, a);
+            uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(resolve_group, VK_FORMAT_S8_UINT);
+            tu7_generic_layer_clear<CHIP>(cmd, cs, buffer_id, PIPE_FORMAT_S8_UINT, mask, true, layer, value, a);
          }
       } else {
-         uint32_t buffer_id = tu_resolve_group_include_buffer<A7XX>(resolve_group, att->format);
-         tu7_generic_layer_clear(cmd, cs, buffer_id, format, mask, false, layer, value, a);
+         uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(resolve_group, att->format);
+         tu7_generic_layer_clear<CHIP>(cmd, cs, buffer_id, format, mask, false, layer, value, a);
       }
    }
 
@@ -6018,6 +6017,7 @@ tu7_generic_clear_attachment(struct tu_cmd_buffer *cmd,
 
    trace_end_generic_clear(&cmd->rp_trace, cs);
 }
+TU_GENX(tu7_generic_clear_attachment);
 
 /* Transform the render area from framebuffer space to subsampled space. Be
  * conservative if the render area partially covers a fragment.
