@@ -2991,7 +2991,8 @@ tu_image_view_copy_blit(struct fdl6_view *iview,
                         enum pipe_format format,
                         const VkImageSubresourceLayers *subres,
                         uint32_t layer,
-                        bool z_scale)
+                        bool z_scale = false,
+                        bool sample0_only = false)
 {
    VkImageAspectFlags aspect_mask = subres->aspectMask;
 
@@ -3015,30 +3016,29 @@ tu_image_view_copy_blit(struct fdl6_view *iview,
       },
       .format = tu_format_for_aspect(format, aspect_mask),
       .type = z_scale ? FDL_VIEW_TYPE_3D : FDL_VIEW_TYPE_2D,
+      .sample0_only = sample0_only,
    };
    fdl6_view_init<CHIP>(iview, &layout, &args, false);
 }
 
 template<chip CHIP>
 static void
-tu_image_view_copy(struct fdl6_view *iview,
-                   struct tu_image *image,
-                   enum pipe_format format,
-                   const VkImageSubresourceLayers *subres,
-                   uint32_t layer)
+tu_resolve_view(struct fdl6_view *view,
+                struct tu_image *image,
+                enum pipe_format format,
+                VkImageAspectFlags aspect_mask,
+                const VkImageSubresourceLayers *subres,
+                uint32_t layer)
 {
-   tu_image_view_copy_blit<CHIP>(iview, image, format, subres, layer, false);
-}
+   const VkImageSubresourceLayers aspect_subres = {
+      .aspectMask = aspect_mask,
+      .mipLevel = subres->mipLevel,
+      .baseArrayLayer = subres->baseArrayLayer,
+      .layerCount = subres->layerCount,
+   };
+   const bool sample0_only = vk_format_is_depth_or_stencil(image->vk.format);
 
-template<chip CHIP>
-static void
-tu_image_view_blit(struct fdl6_view *iview,
-                   struct tu_image *image,
-                   const VkImageSubresourceLayers *subres,
-                   uint32_t layer)
-{
-   enum pipe_format format = tu_aspects_to_plane(image->vk.format, subres->aspectMask);
-   tu_image_view_copy_blit<CHIP>(iview, image, format, subres, layer, false);
+   tu_image_view_copy_blit<CHIP>(view, image, format, &aspect_subres, layer, false, sample0_only);
 }
 
 template <chip CHIP>
@@ -3174,16 +3174,15 @@ tu6_blit_image(struct tu_cmd_buffer *cmd,
    }
 
    struct fdl6_view dst, src;
-   tu_image_view_blit<CHIP>(
-      &dst, dst_image, &info->dstSubresource,
-      MIN2(info->dstOffsets[0].z, info->dstOffsets[1].z));
+   tu_image_view_copy_blit<CHIP>(&dst, dst_image, dst_format, &info->dstSubresource,
+                                 MIN2(info->dstOffsets[0].z, info->dstOffsets[1].z));
 
    if (z_scale) {
       tu_image_view_copy_blit<CHIP>(&src, src_image, src_format,
                                     &info->srcSubresource, 0, true);
       ops->src(cmd, cs, &src, 0, filter, dst_format);
    } else {
-      tu_image_view_blit<CHIP>(&src, src_image, &info->srcSubresource, info->srcOffsets[0].z);
+      tu_image_view_copy_blit<CHIP>(&src, src_image, src_format, &info->srcSubresource, info->srcOffsets[0].z);
    }
 
    for (uint32_t i = 0; i < layers; i++) {
@@ -3322,8 +3321,7 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
               static_cast<VkSampleCountFlagBits>(dst_image->layout[0].nr_samples));
 
    struct fdl6_view dst;
-   tu_image_view_copy<CHIP>(&dst, dst_image, dst_format,
-                            &info->imageSubresource, offset.z);
+   tu_image_view_copy_blit<CHIP>(&dst, dst_image, dst_format, &info->imageSubresource, offset.z);
 
    for (uint32_t i = 0; i < layers; i++) {
       ops->dst(cs, &dst, i, src_format);
@@ -3730,8 +3728,7 @@ tu_copy_image_to_buffer(struct tu_cmd_buffer *cmd,
               VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
 
    struct fdl6_view src;
-   tu_image_view_copy<CHIP>(&src, src_image, src_format,
-                            &info->imageSubresource, offset.z);
+   tu_image_view_copy_blit<CHIP>(&src, src_image, src_format, &info->imageSubresource, offset.z);
 
    for (uint32_t i = 0; i < layers; i++) {
       ops->src(cmd, cs, &src, i, VK_FILTER_NEAREST, dst_format);
@@ -4027,8 +4024,8 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
    struct fdl6_view dst, src;
 
    if (use_staging_blit) {
-      tu_image_view_copy<CHIP>(&dst, dst_image, dst_format, &info->dstSubresource, dst_offset.z);
-      tu_image_view_copy<CHIP>(&src, src_image, src_format, &info->srcSubresource, src_offset.z);
+      tu_image_view_copy_blit<CHIP>(&dst, dst_image, dst_format, &info->dstSubresource, dst_offset.z);
+      tu_image_view_copy_blit<CHIP>(&src, src_image, src_format, &info->srcSubresource, src_offset.z);
 
       struct fdl_layout staging_layout = { 0 };
       VkOffset3D staging_offset = { 0 };
@@ -4127,8 +4124,8 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
          ops->run(cmd, cs);
       }
    } else {
-      tu_image_view_copy<CHIP>(&dst, dst_image, dst_format, &info->dstSubresource, dst_offset.z);
-      tu_image_view_copy<CHIP>(&src, src_image, src_format, &info->srcSubresource, src_offset.z);
+      tu_image_view_copy_blit<CHIP>(&dst, dst_image, dst_format, &info->dstSubresource, dst_offset.z);
+      tu_image_view_copy_blit<CHIP>(&src, src_image, src_format, &info->srcSubresource, src_offset.z);
 
       ops->setup(cmd, cs, src_format, dst_format, info->dstSubresource.aspectMask,
                  blit_param, false, dst_image->layout[0].ubwc,
@@ -4608,44 +4605,53 @@ tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
    trace_start_resolve_image(&cmd->trace, &cmd->cs, cmd, src_image->vk.format,
                              dst_image->vk.format);
 
-   enum pipe_format src_format =
-      vk_format_to_pipe_format(src_image->vk.format);
-   enum pipe_format dst_format =
-      vk_format_to_pipe_format(dst_image->vk.format);
+   const VkFormat vk_src_format = src_image->vk.format;
+   const VkFormat vk_dst_format = dst_image->vk.format;
 
-   VkSampleCountFlagBits src_samples =
-      static_cast<VkSampleCountFlagBits>(src_image->layout[0].nr_samples);
-   bool shader_resolve = !r2d_can_resolve(cmd->device, src_image->vk.format);
+   /* D32_SFLOAT_S8_UINT is stored as a depth plane and a separate stencil
+    * plane, so it is resolved one aspect at a time; every other format is a
+    * single plane, even when it covers both aspects (D24S8).
+    */
+   const bool separate_ds = vk_src_format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+   const uint32_t plane_count = separate_ds ? 2 : 1;
+
+   bool shader_resolve = !r2d_can_resolve(cmd->device, vk_src_format);
    const struct blit_ops *ops =
       shader_resolve ? &r3d_ops<CHIP> : &r2d_ops<CHIP>;
 
-   ops->setup(cmd, cs, src_format, dst_format,
-              VK_IMAGE_ASPECT_COLOR_BIT, 0, false, dst_image->layout[0].ubwc, 
-              shader_resolve ? src_samples : VK_SAMPLE_COUNT_1_BIT,
-              VK_SAMPLE_COUNT_1_BIT);
+   for (uint32_t plane = 0; plane < plane_count; plane++) {
+      const VkImageAspectFlags plane_aspects =
+         separate_ds ? (plane == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT)
+                     : vk_format_aspects(vk_src_format);
 
-   for (uint32_t i = 0; i < pResolveImageInfo->regionCount; ++i) {
-      const VkImageResolve2 *info = &pResolveImageInfo->pRegions[i];
-      uint32_t layers = MAX2(info->extent.depth,
-                             vk_image_subresource_layer_count(&dst_image->vk,
-                                                              &info->dstSubresource));
+      const enum pipe_format src_format = tu_aspects_to_plane(vk_src_format, plane_aspects);
+      const enum pipe_format dst_format = tu_aspects_to_plane(vk_dst_format, plane_aspects);
 
-      /* TODO: aspect masks possible ? */
+      VkSampleCountFlagBits src_samples = static_cast<VkSampleCountFlagBits>(src_image->layout[plane].nr_samples);
 
-      coords(ops, cmd, cs, info->dstOffset, info->srcOffset, info->extent);
+      ops->setup(cmd, cs, src_format, dst_format, VK_IMAGE_ASPECT_COLOR_BIT, 0, false, dst_image->layout[plane].ubwc,
+                 shader_resolve ? src_samples : VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
 
-      struct fdl6_view dst, src;
-      tu_image_view_blit<CHIP>(&dst, dst_image, &info->dstSubresource, info->dstOffset.z);
-      tu_image_view_blit<CHIP>(&src, src_image, &info->srcSubresource, info->srcOffset.z);
+      for (uint32_t i = 0; i < pResolveImageInfo->regionCount; ++i) {
+         const VkImageResolve2 *info = &pResolveImageInfo->pRegions[i];
+         uint32_t layers =
+            MAX2(info->extent.depth, vk_image_subresource_layer_count(&dst_image->vk, &info->dstSubresource));
 
-      for (uint32_t i = 0; i < layers; i++) {
-         ops->src(cmd, cs, &src, i, VK_FILTER_NEAREST, dst_format);
-         ops->dst(cs, &dst, i, src_format);
-         ops->run(cmd, cs);
+         coords(ops, cmd, cs, info->dstOffset, info->srcOffset, info->extent);
+
+         struct fdl6_view dst, src;
+         tu_resolve_view<CHIP>(&dst, dst_image, dst_format, plane_aspects, &info->dstSubresource, info->dstOffset.z);
+         tu_resolve_view<CHIP>(&src, src_image, src_format, plane_aspects, &info->srcSubresource, info->srcOffset.z);
+
+         for (uint32_t i = 0; i < layers; i++) {
+            ops->src(cmd, cs, &src, i, VK_FILTER_NEAREST, dst_format);
+            ops->dst(cs, &dst, i, src_format);
+            ops->run(cmd, cs);
+         }
       }
-   }
 
-   ops->teardown(cmd, cs);
+      ops->teardown(cmd, cs);
+   }
 
    /* The 3D path leaves its own pipeline bound. */
    if (ops == &r3d_ops<CHIP>)
@@ -4860,7 +4866,7 @@ clear_image_cp_blit(struct tu_cmd_buffer *cmd,
          .baseArrayLayer = range->baseArrayLayer,
          .layerCount = 1,
       };
-      tu_image_view_copy_blit<CHIP>(&dst, image, format, &subresource, 0, false);
+      tu_image_view_copy_blit<CHIP>(&dst, image, format, &subresource, 0);
 
       for (uint32_t i = 0; i < layer_count; i++) {
          ops->dst(cs, &dst, i, format);
@@ -4942,7 +4948,7 @@ clear_image_event_blit(struct tu_cmd_buffer *cmd,
          .baseArrayLayer = range->baseArrayLayer,
          .layerCount = 1,
       };
-      tu_image_view_copy_blit<CHIP>(&dst, image, format, &subresource, 0, false);
+      tu_image_view_copy_blit<CHIP>(&dst, image, format, &subresource, 0);
 
       for (uint32_t layer = 0; layer < layer_count; layer++) {
          event_blit_run<CHIP>(cmd, cs, NULL, &dst, layer, aspect_mask == VK_IMAGE_ASPECT_STENCIL_BIT);

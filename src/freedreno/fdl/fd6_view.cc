@@ -463,6 +463,7 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
 
    bool samples_average =
       layout->nr_samples > 1 &&
+      !args->sample0_only &&
       !util_format_is_pure_integer(args->format) &&
       !util_format_is_depth_or_stencil(args->format);
 

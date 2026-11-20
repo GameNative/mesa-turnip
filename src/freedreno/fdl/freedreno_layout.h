@@ -394,6 +394,8 @@ struct fdl_view_args {
    uint32_t filter_center_x;
    uint32_t filter_center_y;
    uint32_t filter_num_phases;
+
+   bool sample0_only;
 };
 
 #define FDL6_TEX_CONST_DWORDS 16
