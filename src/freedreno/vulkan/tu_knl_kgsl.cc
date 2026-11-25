@@ -156,14 +156,33 @@ kgsl_timeline_query_ioctl(int fd,
 static int
 kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
 {
-   return kgsl_drawctxt_create_ioctl(dev->physical_device->local_fd,
-                                     &queue->msm_queue_id);
+   int ret = kgsl_drawctxt_create_ioctl(dev->physical_device->local_fd, &queue->msm_queue_id);
+   if (ret)
+      goto fail;
+
+   if (dev->physical_device->kgsl_sync_impl_type == TU_KGSL_SYNC_IMPL_TYPE_TIMELINE) {
+      ret = kgsl_drawctxt_create_ioctl(dev->physical_device->local_fd, &queue->kgsl.aux_queue_id);
+      if (ret)
+         goto fail;
+   }
+
+   return 0;
+
+fail:
+   if (queue->msm_queue_id)
+      kgsl_drawctxt_destroy_ioctl(dev->physical_device->local_fd, queue->msm_queue_id);
+   if (queue->kgsl.aux_queue_id)
+      kgsl_drawctxt_destroy_ioctl(dev->physical_device->local_fd, queue->kgsl.aux_queue_id);
+   return ret;
 }
 
 static void
 kgsl_submitqueue_close(struct tu_device *dev, struct tu_queue *queue)
 {
-   kgsl_drawctxt_destroy_ioctl(dev->physical_device->local_fd, queue->msm_queue_id);
+   if (queue->msm_queue_id)
+      kgsl_drawctxt_destroy_ioctl(dev->physical_device->local_fd, queue->msm_queue_id);
+   if (queue->kgsl.aux_queue_id)
+      kgsl_drawctxt_destroy_ioctl(dev->physical_device->local_fd, queue->kgsl.aux_queue_id);
 }
 
 static void kgsl_bo_finish(struct tu_device *dev, struct tu_bo *bo);
@@ -2374,6 +2393,454 @@ fail_submit:
    return result;
 }
 
+struct kgsl_queue_submit_timeline_state {
+   void *mem_ctx { NULL };
+
+   template<typename elem_type, size_t num_stack_elements>
+   struct stack_array {
+      elem_type stack_data[num_stack_elements];
+      elem_type *data;
+   };
+
+   template<typename elem_type, size_t num_stack_elements>
+   void init_stack_array(stack_array<elem_type, num_stack_elements>* array,
+                         size_t num_elements)
+   {
+      if (num_elements > num_stack_elements) {
+         if (!mem_ctx)
+            mem_ctx = ralloc_context(NULL);
+         array->data = rzalloc_array(mem_ctx, elem_type, num_elements);
+      } else {
+         array->data = array->stack_data;
+      }
+   }
+
+   uint32_t num_wait_timelines { 0 };
+   stack_array<struct kgsl_timeline_val, 8> wait_timeline_vals;
+
+   struct {
+      int fd { -1 };
+      bool owned { false };
+   } wait_sync_files;
+
+   uint32_t num_signal_timelines { 0 };
+   stack_array<struct kgsl_timeline_val, 8> signal_timeline_vals;
+
+   uint32_t num_signal_sync_files { 0 };
+   stack_array<struct vk_kgsl_sync_file *, 2> signal_sync_files;
+
+   uint32_t num_cmd_syncpoints { 0 };
+   stack_array<struct kgsl_command_syncpoint, 2> cmd_syncpoints;
+};
+
+static void
+kgsl_queue_submit_timeline_state_finish(struct kgsl_queue_submit_timeline_state *state)
+{
+   if (state->wait_sync_files.owned)
+      close(state->wait_sync_files.fd);
+
+   ralloc_free(state->mem_ctx);
+}
+
+static VkResult
+kgsl_queue_submit_timeline_handle_signals(struct kgsl_queue_submit_timeline_state *state,
+                                          struct tu_queue *queue,
+                                          uint32_t timestamp)
+{
+   if (state->num_signal_timelines) {
+      struct kgsl_cmd_syncpoint_timestamp cmd_queue_syncpoint_timestamp = {
+         .context_id = queue->msm_queue_id,
+         .timestamp = timestamp,
+      };
+
+      struct kgsl_command_syncpoint cmd_queue_syncpoint = {
+         .priv = reinterpret_cast<uintptr_t>(&cmd_queue_syncpoint_timestamp),
+         .size = sizeof(struct kgsl_cmd_syncpoint_timestamp),
+         .type = KGSL_CMD_SYNCPOINT_TYPE_TIMESTAMP,
+      };
+
+      struct kgsl_gpu_aux_command_timeline aux_cmd_timeline = {
+         .timelines = reinterpret_cast<uintptr_t>(state->signal_timeline_vals.data),
+         .count = state->num_signal_timelines,
+         .timelines_size = sizeof(struct kgsl_timeline_val),
+      };
+
+      struct kgsl_gpu_aux_command_generic aux_cmd_generic_timeline = {
+         .priv = reinterpret_cast<uintptr_t>(&aux_cmd_timeline),
+         .size = sizeof(struct kgsl_gpu_aux_command_timeline),
+         .type = KGSL_GPU_AUX_COMMAND_TIMELINE,
+      };
+
+      struct kgsl_gpu_aux_command aux_cmd = {
+         .flags = KGSL_GPU_AUX_COMMAND_TIMELINE | KGSL_GPU_AUX_COMMAND_SYNC,
+         .cmdlist = reinterpret_cast<uintptr_t>(&aux_cmd_generic_timeline),
+         .cmdsize = sizeof(struct kgsl_gpu_aux_command_generic),
+         .numcmds = 1,
+         .synclist = reinterpret_cast<uintptr_t>(&cmd_queue_syncpoint),
+         .syncsize = sizeof(struct kgsl_command_syncpoint),
+         .numsyncs = 1,
+         .context_id = queue->kgsl.aux_queue_id,
+      };
+
+      int ret = safe_ioctl(queue->device->physical_device->local_fd,
+                           IOCTL_KGSL_GPU_AUX_COMMAND, &aux_cmd);
+      if (ret)
+         return vk_device_set_lost(&queue->device->vk, "submit failed: %m");
+   }
+
+   for (uint32_t i = 0; i < state->num_signal_sync_files; ++i) {
+      struct kgsl_timestamp_event_fence ts_event_fence = { .fence_fd = -1 };
+      struct kgsl_timestamp_event ts_event = {
+         .type = KGSL_TIMESTAMP_EVENT_FENCE,
+         .timestamp = timestamp,
+         .context_id = queue->msm_queue_id,
+         .priv = &ts_event_fence,
+         .len = sizeof(struct kgsl_timestamp_event_fence),
+      };
+
+      int ret = safe_ioctl(queue->device->physical_device->local_fd,
+                           IOCTL_KGSL_TIMESTAMP_EVENT, &ts_event);
+      if (ret)
+         return vk_device_set_lost(&queue->device->vk, "submit failed: %m");
+
+      vk_kgsl_sync_file_set_state(state->signal_sync_files.data[i],
+                                  VK_KGSL_SYNC_FILE_STATE_FD, ts_event_fence.fence_fd);
+   }
+
+   return VK_SUCCESS;
+}
+
+static VkResult
+kgsl_queue_submit_timeline(struct tu_queue *queue, void *_submit,
+                           struct vk_sync_wait *waits, uint32_t wait_count,
+                           struct vk_sync_signal *signals, uint32_t signal_count,
+                           struct tu_u_trace_submission_data *u_trace_submission_data)
+{
+   struct tu_kgsl_queue_submit *submit =
+      (struct tu_kgsl_queue_submit *)_submit;
+
+   struct kgsl_profiling profiling = { 0 };
+   if (u_trace_submission_data) {
+#if HAVE_PERFETTO
+      profiling.start_ts = tu_perfetto_begin_submit();
+#endif
+   }
+
+   struct kgsl_queue_submit_timeline_state state = { 0 };
+   int ret = 0;
+
+   for (uint32_t i = 0; i < wait_count; ++i) {
+      switch (vk_kgsl_get_sync_type(waits[i].sync)) {
+      case VK_KGSL_SYNC_TYPE_TIMELINE:
+         ++state.num_wait_timelines;
+         break;
+      case VK_KGSL_SYNC_TYPE_SYNC_FILE:
+      {
+         struct vk_kgsl_sync_file *sync_file = vk_kgsl_get_sync_file(waits[i].sync);
+         switch (sync_file->state) {
+         case VK_KGSL_SYNC_FILE_STATE_UNSIGNALED:
+            assert(!"invalid state for a wait vk_kgsl_sync_file");
+            break;
+         case VK_KGSL_SYNC_FILE_STATE_SIGNALED:
+            break;
+         case VK_KGSL_SYNC_FILE_STATE_FD:
+            if (state.wait_sync_files.fd != -1) {
+               int fd = sync_merge("tu_knl_kgsl", state.wait_sync_files.fd, sync_file->fd);
+               if (fd >= 0) {
+                  if (state.wait_sync_files.owned)
+                     close(state.wait_sync_files.fd);
+                  state.wait_sync_files = { .fd = fd, .owned = true };
+               } else {
+                  ret = -errno;
+               }
+            } else {
+               state.wait_sync_files.fd = sync_file->fd;
+            }
+            break;
+         }
+         break;
+      }
+      }
+
+      if (ret)
+         break;
+   }
+
+   if (ret) {
+      kgsl_queue_submit_timeline_state_finish(&state);
+      return vk_errorf(&queue->device->vk, VK_ERROR_OUT_OF_HOST_MEMORY,
+                       "wait sync_file handling failed");
+   }
+
+   state.init_stack_array(&state.wait_timeline_vals, state.num_wait_timelines);
+   {
+      uint32_t wait_timeline_vals_idx = 0;
+
+      for (uint32_t i = 0; i < wait_count; ++i) {
+         if (vk_kgsl_get_sync_type(waits[i].sync) != VK_KGSL_SYNC_TYPE_TIMELINE)
+            continue;
+
+         struct vk_kgsl_timeline *timeline = vk_kgsl_get_timeline(waits[i].sync);
+         state.wait_timeline_vals.data[wait_timeline_vals_idx++] = {
+            .seqno = waits[i].wait_value,
+            .timeline = timeline->id,
+         };
+      }
+
+      assert(wait_timeline_vals_idx == state.num_wait_timelines);
+   }
+
+   struct kgsl_cmd_syncpoint_timeline cmd_syncpoint_wait_timeline_vals = {
+      .timelines = reinterpret_cast<uintptr_t>(state.wait_timeline_vals.data),
+      .count = state.num_wait_timelines,
+      .timelines_size = sizeof(struct kgsl_timeline_val),
+   };
+
+   struct kgsl_cmd_syncpoint_fence cmd_syncpoint_fence = {
+      .fd = state.wait_sync_files.fd,
+   };
+
+   if (state.num_wait_timelines)
+      ++state.num_cmd_syncpoints;
+   if (cmd_syncpoint_fence.fd >= 0)
+      ++state.num_cmd_syncpoints;
+
+   state.init_stack_array(&state.cmd_syncpoints, state.num_cmd_syncpoints);
+   {
+      uint32_t cmd_syncpoints_idx = 0;
+
+      if (state.num_wait_timelines) {
+         state.cmd_syncpoints.data[cmd_syncpoints_idx++] = {
+            .priv = reinterpret_cast<uintptr_t>(&cmd_syncpoint_wait_timeline_vals),
+            .size = sizeof(struct kgsl_cmd_syncpoint_timeline),
+            .type = KGSL_CMD_SYNCPOINT_TYPE_TIMELINE,
+         };
+      }
+
+      if (cmd_syncpoint_fence.fd >= 0) {
+         state.cmd_syncpoints.data[cmd_syncpoints_idx++] = {
+            .priv = reinterpret_cast<uintptr_t>(&cmd_syncpoint_fence),
+            .size = sizeof(struct kgsl_cmd_syncpoint_fence),
+            .type = KGSL_CMD_SYNCPOINT_TYPE_FENCE,
+         };
+      }
+
+      assert(cmd_syncpoints_idx == state.num_cmd_syncpoints);
+   }
+
+   for (uint32_t i = 0; i < signal_count; ++i) {
+      switch (vk_kgsl_get_sync_type(signals[i].sync)) {
+      case VK_KGSL_SYNC_TYPE_TIMELINE:
+         ++state.num_signal_timelines;
+         break;
+      case VK_KGSL_SYNC_TYPE_SYNC_FILE:
+         ++state.num_signal_sync_files;
+         break;
+      }
+   }
+
+   state.init_stack_array(&state.signal_timeline_vals, state.num_signal_timelines);
+   state.init_stack_array(&state.signal_sync_files, state.num_signal_sync_files);
+   {
+      uint32_t signal_timeline_vals_idx = 0;
+      uint32_t signal_sync_files_idx = 0;
+
+      for (uint32_t i = 0; i < signal_count; ++i) {
+         switch (vk_kgsl_get_sync_type(signals[i].sync)) {
+         case VK_KGSL_SYNC_TYPE_TIMELINE:
+         {
+            struct vk_kgsl_timeline *timeline = vk_kgsl_get_timeline(signals[i].sync);
+            state.signal_timeline_vals.data[signal_timeline_vals_idx++] = {
+               .seqno = signals[i].signal_value,
+               .timeline = timeline->id
+            };
+            break;
+         }
+         case VK_KGSL_SYNC_TYPE_SYNC_FILE:
+            state.signal_sync_files.data[signal_sync_files_idx++] = vk_kgsl_get_sync_file(signals[i].sync);
+            break;
+         }
+      }
+
+      assert(signal_timeline_vals_idx == state.num_signal_timelines);
+      assert(signal_sync_files_idx == state.num_signal_sync_files);
+   }
+
+   if (submit->commands.size == 0 && submit->bind_cmds.size == 0) {
+      VkResult result = VK_SUCCESS;
+
+      if (!state.num_cmd_syncpoints && !state.num_signal_timelines && !state.num_signal_sync_files) {
+         kgsl_queue_submit_timeline_state_finish(&state);
+         return result;
+      }
+
+      if (state.num_cmd_syncpoints) {
+         struct kgsl_gpu_command req = {
+            .flags = KGSL_CMDBATCH_SYNC,
+            .synclist = reinterpret_cast<uintptr_t>(state.cmd_syncpoints.data),
+            .syncsize = sizeof(struct kgsl_command_syncpoint),
+            .numsyncs = state.num_cmd_syncpoints,
+            .context_id = queue->msm_queue_id,
+         };
+
+         ret = safe_ioctl(queue->device->physical_device->local_fd,
+                          IOCTL_KGSL_GPU_COMMAND, &req);
+         if (ret) {
+            result = vk_device_set_lost(&queue->device->vk, "submit failed: %m");
+            goto fail_empty_submit;
+         }
+      }
+
+      if (state.num_signal_timelines || state.num_signal_sync_files) {
+         struct kgsl_gpu_command req = {
+            .flags = KGSL_CMDBATCH_MARKER,
+            .context_id = queue->msm_queue_id,
+         };
+
+         ret = safe_ioctl(queue->device->physical_device->local_fd,
+                          IOCTL_KGSL_GPU_COMMAND, &req);
+         if (ret) {
+            result = vk_device_set_lost(&queue->device->vk, "submit failed: %m");
+            goto fail_empty_submit;
+         }
+
+         result = kgsl_queue_submit_timeline_handle_signals(&state, queue, req.timestamp);
+         if (result != VK_SUCCESS)
+            goto fail_empty_submit;
+
+         p_atomic_set(&queue->fence, req.timestamp);
+      }
+
+fail_empty_submit:
+      kgsl_queue_submit_timeline_state_finish(&state);
+      return result;
+   }
+
+   /* For sanity: we're either dealing with commands or binds. In either case,
+    * the first dispatched command should wait on the specified timelines.
+    * An additional aux command will take care of timeline signals.
+    */
+   assert((submit->commands.size == 0) ^ (submit->bind_cmds.size == 0));
+
+   if (u_trace_submission_data) {
+      VkResult result = kgsl_profiling_alloc(&profiling, queue, u_trace_submission_data);
+      if (result != VK_SUCCESS) {
+         kgsl_queue_submit_timeline_state_finish(&state);
+         return result;
+      }
+   }
+
+   uint32_t timestamp = 0;
+   VkResult result = VK_SUCCESS;
+   bool profiling_submitted = false;
+
+   if (u_trace_submission_data) {
+      struct timespec realtime = {};
+      clock_gettime(CLOCK_REALTIME, &realtime);
+
+      struct timespec boottime = {};
+      clock_gettime(CLOCK_BOOTTIME, &boottime);
+
+      u_trace_submission_data->kgsl.submit = {
+         .realtime_ns = timespec_to_nsec(&realtime),
+         .boottime_ns = timespec_to_nsec(&boottime),
+      };
+   }
+
+   if (submit->commands.size != 0) {
+      struct kgsl_gpu_command req = {
+         .flags = KGSL_CMDBATCH_SUBMIT_IB_LIST,
+         .cmdlist = (uint64_t)(uintptr_t) submit->commands.data,
+         .cmdsize = sizeof(struct kgsl_command_object),
+         .numcmds = util_dynarray_num_elements(&submit->commands,
+                                               struct kgsl_command_object),
+         .context_id = queue->msm_queue_id,
+      };
+
+      if (state.num_cmd_syncpoints) {
+         req.synclist = reinterpret_cast<uintptr_t>(state.cmd_syncpoints.data);
+         req.syncsize = sizeof(struct kgsl_command_syncpoint);
+         req.numsyncs = state.num_cmd_syncpoints;
+      }
+
+      if (profiling.cmd_obj.size) {
+         req.flags |= KGSL_CMDBATCH_PROFILING;
+         req.objlist = (uintptr_t) &profiling.cmd_obj;
+         req.objsize = sizeof(struct kgsl_command_object);
+         req.numobjs = 1;
+      }
+
+      ret = safe_ioctl(queue->device->physical_device->local_fd,
+                       IOCTL_KGSL_GPU_COMMAND, &req);
+
+      /* EPROTO - Device faulted since the last check. */
+      profiling_submitted = profiling.cmd_obj.size && (ret == 0 || errno == EPROTO);
+      if (ret) {
+         result = vk_device_set_lost(&queue->device->vk, "submit failed: %m");
+         goto fail_submit;
+      }
+
+      timestamp = req.timestamp;
+   }
+
+   if (submit->bind_cmds.size != 0) {
+      kgsl_bind_finalize(submit);
+
+      uint32_t i = 0;
+      util_dynarray_foreach(&submit->bind_cmds,
+                            struct kgsl_gpu_aux_command_bind, bind) {
+         struct kgsl_gpu_aux_command_generic aux_cmd_generic = {
+            .priv = reinterpret_cast<uintptr_t>(bind),
+            .size = sizeof(struct kgsl_gpu_aux_command_bind),
+            .type = KGSL_GPU_AUX_COMMAND_BIND,
+         };
+
+         struct kgsl_gpu_aux_command aux_cmd = {
+            .flags = KGSL_GPU_AUX_COMMAND_BIND,
+            .cmdlist = reinterpret_cast<uintptr_t>(&aux_cmd_generic),
+            .cmdsize = sizeof(struct kgsl_gpu_aux_command_generic),
+            .numcmds = 1,
+            .context_id = queue->msm_queue_id,
+         };
+
+         if (i == 0 && state.num_cmd_syncpoints) {
+            aux_cmd.flags |= KGSL_GPU_AUX_COMMAND_SYNC;
+            aux_cmd.synclist = reinterpret_cast<uintptr_t>(state.cmd_syncpoints.data);
+            aux_cmd.syncsize = sizeof(struct kgsl_command_syncpoint);
+            aux_cmd.numsyncs = state.num_cmd_syncpoints;
+         }
+
+         ret = safe_ioctl(queue->device->physical_device->local_fd,
+                          IOCTL_KGSL_GPU_AUX_COMMAND, &aux_cmd);
+         if (ret) {
+            result = vk_device_set_lost(&queue->device->vk, "submit failed: %m");
+            goto fail_submit;
+         }
+
+         timestamp = aux_cmd.timestamp;
+         ++i;
+      }
+   }
+
+#if HAVE_PERFETTO
+   if (u_trace_submission_data)
+      kgsl_profiling_end_perfetto_submit(&profiling, queue);
+#endif
+
+   result = kgsl_queue_submit_timeline_handle_signals(&state, queue, timestamp);
+   if (result != VK_SUCCESS)
+      goto fail_submit;
+
+   p_atomic_set(&queue->fence, timestamp);
+
+fail_submit:
+   if (result != VK_SUCCESS && u_trace_submission_data && !profiling_submitted)
+      kgsl_profiling_free(&profiling, queue, u_trace_submission_data);
+
+   kgsl_queue_submit_timeline_state_finish(&state);
+   return result;
+}
+
 static VkResult
 kgsl_queue_submit(struct tu_queue *queue, void *submit,
                   struct vk_sync_wait *waits, uint32_t wait_count,
@@ -2386,6 +2853,11 @@ kgsl_queue_submit(struct tu_queue *queue, void *submit,
                                        waits, wait_count,
                                        signals, signal_count,
                                        u_trace_submission_data);
+   case TU_KGSL_SYNC_IMPL_TYPE_TIMELINE:
+      return kgsl_queue_submit_timeline(queue, submit,
+                                        waits, wait_count,
+                                        signals, signal_count,
+                                        u_trace_submission_data);
    }
 
    return VK_ERROR_UNKNOWN;

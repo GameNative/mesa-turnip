@@ -82,6 +82,7 @@ struct tu_queue_family {
 
 enum tu_kgsl_sync_impl_type {
    TU_KGSL_SYNC_IMPL_TYPE_SYNCOBJ,
+   TU_KGSL_SYNC_IMPL_TYPE_TIMELINE,
 };
 
 extern uint64_t os_page_size;
