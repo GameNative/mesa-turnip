@@ -48,31 +48,46 @@ safe_ioctl(int fd, unsigned long request, void *arg)
 }
 
 static int
-kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+kgsl_drawctxt_create_ioctl(int fd,
+                           uint32_t *id)
 {
    struct kgsl_drawctxt_create req = {
       .flags = KGSL_CONTEXT_SAVE_GMEM |
               KGSL_CONTEXT_NO_GMEM_ALLOC |
               KGSL_CONTEXT_PREAMBLE,
    };
+   int ret = safe_ioctl(fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
 
-   int ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
-   if (ret)
-      return ret;
+   if (!ret) {
+      /* Sentinel value, returned valid ID should be non-zero. */
+      assert(req.drawctxt_id != 0);
+      *id = req.drawctxt_id;
+   }
+   return ret;
+}
 
-   queue->msm_queue_id = req.drawctxt_id;
+static int
+kgsl_drawctxt_destroy_ioctl(int fd,
+                            uint32_t id)
+{
+   assert(id != 0);
+   struct kgsl_drawctxt_destroy req = {
+      .drawctxt_id = id,
+   };
+   return safe_ioctl(fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &req);
+}
 
-   return 0;
+static int
+kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+{
+   return kgsl_drawctxt_create_ioctl(dev->physical_device->local_fd,
+                                     &queue->msm_queue_id);
 }
 
 static void
 kgsl_submitqueue_close(struct tu_device *dev, struct tu_queue *queue)
 {
-   struct kgsl_drawctxt_destroy req = {
-      .drawctxt_id = queue->msm_queue_id,
-   };
-
-   safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &req);
+   kgsl_drawctxt_destroy_ioctl(dev->physical_device->local_fd, queue->msm_queue_id);
 }
 
 static void kgsl_bo_finish(struct tu_device *dev, struct tu_bo *bo);
