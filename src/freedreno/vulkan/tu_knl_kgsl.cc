@@ -1675,8 +1675,241 @@ const struct vk_sync_type vk_kgsl_timeline_type = {
    .wait_many = vk_kgsl_timeline_wait_many,
 };
 
+enum vk_kgsl_sync_file_state {
+   VK_KGSL_SYNC_FILE_STATE_UNSIGNALED,
+   VK_KGSL_SYNC_FILE_STATE_SIGNALED,
+   VK_KGSL_SYNC_FILE_STATE_FD,
+};
+
+struct vk_kgsl_sync_file
+{
+   struct vk_sync vk;
+   enum vk_kgsl_sync_file_state state;
+   /* Owned sync_file, only valid in VK_KGSL_SYNC_FILE_STATE_FD, else -1. */
+   int fd;
+};
+
+/* Takes ownership of fd and closes the previously held one, if any. The
+ * submit path must call this under device->submit_mutex, as CPU waits on
+ * unsignaled syncs observe the state change through device->timeline_cond.
+ */
+static void
+vk_kgsl_sync_file_set_state(struct vk_kgsl_sync_file *sync_file,
+                            enum vk_kgsl_sync_file_state state,
+                            int fd)
+{
+   if (sync_file->fd != -1)
+      close(sync_file->fd);
+
+   sync_file->state = state;
+   sync_file->fd = fd;
+}
+
+/* Dups fd, translating failures into a VkResult. */
+static VkResult
+vk_kgsl_sync_file_dup(struct vk_device *device, int fd, int *out_fd)
+{
+   int dup_fd = os_dupfd_cloexec(fd);
+   if (dup_fd < 0) {
+      const int error = errno;
+      if (error == ENOMEM || error == EMFILE || error == ENFILE)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+      return vk_errorf(device, VK_ERROR_UNKNOWN,
+                       "sync_file dup failed: %s", strerror(error));
+   }
+
+   *out_fd = dup_fd;
+   return VK_SUCCESS;
+}
+
+static VkResult
+vk_kgsl_sync_file_init(struct vk_device *_device,
+                       struct vk_sync *sync,
+                       uint64_t initial_value)
+{
+   struct vk_kgsl_sync_file *sync_file = container_of(sync, struct vk_kgsl_sync_file, vk);
+
+   sync_file->state = initial_value ? VK_KGSL_SYNC_FILE_STATE_SIGNALED :
+                                      VK_KGSL_SYNC_FILE_STATE_UNSIGNALED;
+   sync_file->fd = -1;
+   return VK_SUCCESS;
+}
+
+static void
+vk_kgsl_sync_file_finish(struct vk_device *_device,
+                         struct vk_sync *sync)
+{
+   struct vk_kgsl_sync_file *sync_file = container_of(sync, struct vk_kgsl_sync_file, vk);
+
+   if (sync_file->fd != -1)
+      close(sync_file->fd);
+}
+
+static VkResult
+vk_kgsl_sync_file_reset(struct vk_device *_device,
+                     struct vk_sync *sync)
+{
+   struct vk_kgsl_sync_file *sync_file = container_of(sync, struct vk_kgsl_sync_file, vk);
+
+   vk_kgsl_sync_file_set_state(sync_file, VK_KGSL_SYNC_FILE_STATE_UNSIGNALED, -1);
+   return VK_SUCCESS;
+}
+
+static VkResult
+vk_kgsl_sync_file_wait(struct vk_device *_device,
+                       struct vk_sync *sync,
+                       uint64_t wait_value,
+                       enum vk_sync_wait_flags wait_flags,
+                       uint64_t abs_timeout_ns)
+{
+   struct tu_device *device = container_of(_device, struct tu_device, vk);
+   struct vk_kgsl_sync_file *sync_file = container_of(sync, struct vk_kgsl_sync_file, vk);
+
+   /* The sync may be waited on before the submit that signals it, e.g. a
+    * vkWaitForFences() racing a vkQueueSubmit() on another thread. The
+    * submit path updates the state under submit_mutex and the runtime
+    * broadcasts timeline_cond afterwards, so wait for that first.
+    */
+   if (sync_file->state == VK_KGSL_SYNC_FILE_STATE_UNSIGNALED) {
+      if (abs_timeout_ns == 0)
+         return VK_TIMEOUT;
+
+      const bool infinite = abs_timeout_ns >= INT64_MAX;
+      struct timespec abstime;
+      if (!infinite)
+         timespec_from_nsec(&abstime, abs_timeout_ns);
+
+      pthread_mutex_lock(&device->submit_mutex);
+      while (sync_file->state == VK_KGSL_SYNC_FILE_STATE_UNSIGNALED) {
+         int ret = infinite ?
+            pthread_cond_wait(&device->timeline_cond, &device->submit_mutex) :
+            pthread_cond_timedwait(&device->timeline_cond,
+                                   &device->submit_mutex, &abstime);
+         if (ret != 0) {
+            pthread_mutex_unlock(&device->submit_mutex);
+            if (ret == ETIMEDOUT)
+               return VK_TIMEOUT;
+
+            return vk_errorf(_device, VK_ERROR_UNKNOWN,
+                             "sync_file pending wait failed: %s",
+                             strerror(ret));
+         }
+      }
+      pthread_mutex_unlock(&device->submit_mutex);
+   }
+
+   if (sync_file->state == VK_KGSL_SYNC_FILE_STATE_SIGNALED)
+      return VK_SUCCESS;
+
+   assert(sync_file->state == VK_KGSL_SYNC_FILE_STATE_FD);
+
+   /* Not sync_wait(): its EINTR handling doesn't adjust the timeout
+    * correctly. Recompute the remaining time on every pass instead, like
+    * wait_timestamp_safe() does.
+    */
+   while (true) {
+      struct pollfd fds = {
+         .fd = sync_file->fd,
+         .events = POLLIN,
+      };
+
+      int ret = poll(&fds, 1, get_relative_ms(abs_timeout_ns));
+      if (ret > 0) {
+         if (fds.revents & (POLLERR | POLLNVAL)) {
+            return vk_errorf(_device, VK_ERROR_UNKNOWN,
+                             "sync_file wait failed: fd %d, revents 0x%x",
+                             sync_file->fd, fds.revents);
+         }
+         return VK_SUCCESS;
+      }
+
+      if (ret == 0)
+         return VK_TIMEOUT;
+
+      const int error = errno;
+      if (error != EINTR && error != EAGAIN) {
+         return vk_errorf(_device, VK_ERROR_UNKNOWN,
+                          "sync_file wait failed: fd %d, %s",
+                          sync_file->fd, strerror(error));
+      }
+   }
+}
+
+static VkResult
+vk_kgsl_sync_file_import_sync_file(struct vk_device *_device,
+                                   struct vk_sync *sync,
+                                   int fd)
+{
+   struct vk_kgsl_sync_file *sync_file = container_of(sync, struct vk_kgsl_sync_file, vk);
+
+   /* The type has no .signal, so vk_sync_import_sync_file() passes -1
+    * through to here. It means an already signaled payload.
+    */
+   if (fd < 0) {
+      vk_kgsl_sync_file_set_state(sync_file, VK_KGSL_SYNC_FILE_STATE_SIGNALED, -1);
+      return VK_SUCCESS;
+   }
+
+   /* The runtime closes the caller's fd after a successful import, so keep
+    * our own reference. On failure the sync must stay untouched and the
+    * caller's fd stays open.
+    */
+   int dup_fd;
+   VkResult result = vk_kgsl_sync_file_dup(_device, fd, &dup_fd);
+   if (result != VK_SUCCESS)
+      return result;
+
+   vk_kgsl_sync_file_set_state(sync_file, VK_KGSL_SYNC_FILE_STATE_FD, dup_fd);
+   return VK_SUCCESS;
+}
+
+static VkResult
+vk_kgsl_sync_file_export_sync_file(struct vk_device *_device,
+                                   struct vk_sync *sync,
+                                   int *pFd)
+{
+   struct vk_kgsl_sync_file *sync_file = container_of(sync, struct vk_kgsl_sync_file, vk);
+
+   switch (sync_file->state) {
+   case VK_KGSL_SYNC_FILE_STATE_SIGNALED:
+      *pFd = -1;
+      return VK_SUCCESS;
+
+   case VK_KGSL_SYNC_FILE_STATE_FD:
+      return vk_kgsl_sync_file_dup(_device, sync_file->fd, pFd);
+
+   case VK_KGSL_SYNC_FILE_STATE_UNSIGNALED:
+      /* Invalid usage: VUID-VkSemaphoreGetFdInfoKHR-handleType-03254 (and
+       * the equivalent rule for fences) requires a signal operation to have
+       * been submitted. Exporting -1 would claim the payload is signaled.
+       */
+      assert(!"Exporting an unsignaled sync_file payload");
+      return vk_errorf(_device, VK_ERROR_UNKNOWN,
+                       "Cannot export an unsignaled sync_file payload");
+   }
+
+   UNREACHABLE("invalid sync_file state");
+}
+
+const struct vk_sync_type vk_kgsl_sync_file_type = {
+   .size = sizeof(struct vk_kgsl_sync_file),
+   .features = static_cast<enum vk_sync_features>(
+               VK_SYNC_FEATURE_BINARY |
+               VK_SYNC_FEATURE_GPU_WAIT |
+               VK_SYNC_FEATURE_CPU_WAIT |
+               VK_SYNC_FEATURE_CPU_RESET),
+   .init = vk_kgsl_sync_file_init,
+   .finish = vk_kgsl_sync_file_finish,
+   .reset = vk_kgsl_sync_file_reset,
+   .wait = vk_kgsl_sync_file_wait,
+   .import_sync_file = vk_kgsl_sync_file_import_sync_file,
+   .export_sync_file = vk_kgsl_sync_file_export_sync_file,
+};
+
 enum vk_kgsl_sync_type {
    VK_KGSL_SYNC_TYPE_TIMELINE,
+   VK_KGSL_SYNC_TYPE_SYNC_FILE,
 };
 
 static enum vk_kgsl_sync_type
@@ -1686,6 +1919,8 @@ vk_kgsl_get_sync_type(struct vk_sync *sync)
 
    if (type == &vk_kgsl_timeline_type)
       return VK_KGSL_SYNC_TYPE_TIMELINE;
+   if (type == &vk_kgsl_sync_file_type)
+      return VK_KGSL_SYNC_TYPE_SYNC_FILE;
    UNREACHABLE("invalid sync type");
 }
 
@@ -1694,6 +1929,13 @@ vk_kgsl_get_timeline(struct vk_sync *sync)
 {
    assert(sync->type == &vk_kgsl_timeline_type);
    return container_of(sync, struct vk_kgsl_timeline, vk);
+}
+
+static struct vk_kgsl_sync_file *
+vk_kgsl_get_sync_file(struct vk_sync *sync)
+{
+   assert(sync->type == &vk_kgsl_sync_file_type);
+   return container_of(sync, struct vk_kgsl_sync_file, vk);
 }
 
 struct tu_kgsl_queue_submit {
