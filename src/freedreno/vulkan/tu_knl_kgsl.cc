@@ -3146,6 +3146,7 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
    static const char dma_heap_path[] = "/dev/dma_heap/system";
    static const char ion_path[] = "/dev/ion";
    int dma_fd;
+   uint32_t dummy_timeline_id = 0;
 
    dma_fd = open(dma_heap_path, O_RDONLY);
    if (dma_fd >= 0) {
@@ -3216,14 +3217,33 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
 
    device->submitqueue_priority_count = 1;
 
-   device->kgsl_sync_impl_type = TU_KGSL_SYNC_IMPL_TYPE_SYNCOBJ;
+   /* Prefer timeline-based sync implementation if supported by the kernel,
+    * unless disabled through TU_DEBUG=notimelinesync.
+    */
+   if (!TU_DEBUG(NO_TIMELINE_SYNC) &&
+       kgsl_timeline_create_ioctl(fd, 0, &dummy_timeline_id) == 0) {
+      kgsl_timeline_destroy_ioctl(fd, dummy_timeline_id);
+      device->kgsl_sync_impl_type = TU_KGSL_SYNC_IMPL_TYPE_TIMELINE;
+   } else {
+      device->kgsl_sync_impl_type = TU_KGSL_SYNC_IMPL_TYPE_SYNCOBJ;
+   }
 
    switch (device->kgsl_sync_impl_type) {
    case TU_KGSL_SYNC_IMPL_TYPE_SYNCOBJ:
       device->timeline_type = vk_sync_timeline_get_type(&vk_kgsl_sync_type);
       device->sync_types[0] = &vk_kgsl_sync_type;
       device->sync_types[1] = &device->timeline_type.sync;
-      device->sync_types[2] = NULL;
+      device->sync_types[2] = device->sync_types[3] = NULL;
+      break;
+   case TU_KGSL_SYNC_IMPL_TYPE_TIMELINE:
+      device->binary_type = vk_sync_binary_get_type(&vk_kgsl_timeline_type);
+      device->binary_type.sync.import_sync_file = NULL;
+      device->binary_type.sync.export_sync_file = NULL;
+
+      device->sync_types[0] = &vk_kgsl_timeline_type;
+      device->sync_types[1] = &device->binary_type.sync;
+      device->sync_types[2] = &vk_kgsl_sync_file_type;
+      device->sync_types[3] = NULL;
       break;
    }
 
