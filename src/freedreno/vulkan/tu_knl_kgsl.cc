@@ -1623,10 +1623,10 @@ kgsl_profiling_end_perfetto_submit(struct kgsl_profiling *profiling,
 #endif
 
 static VkResult
-kgsl_queue_submit(struct tu_queue *queue, void *_submit,
-                  struct vk_sync_wait *waits, uint32_t wait_count,
-                  struct vk_sync_signal *signals, uint32_t signal_count,
-                  struct tu_u_trace_submission_data *u_trace_submission_data)
+kgsl_queue_submit_syncobj(struct tu_queue *queue, void *_submit,
+                          struct vk_sync_wait *waits, uint32_t wait_count,
+                          struct vk_sync_signal *signals, uint32_t signal_count,
+                          struct tu_u_trace_submission_data *u_trace_submission_data)
 {
    struct tu_kgsl_queue_submit *submit =
       static_cast<struct tu_kgsl_queue_submit *>(_submit);
@@ -1879,6 +1879,23 @@ fail_submit:
       kgsl_profiling_free(&profiling, queue, u_trace_submission_data);
 
    return result;
+}
+
+static VkResult
+kgsl_queue_submit(struct tu_queue *queue, void *submit,
+                  struct vk_sync_wait *waits, uint32_t wait_count,
+                  struct vk_sync_signal *signals, uint32_t signal_count,
+                  struct tu_u_trace_submission_data *u_trace_submission_data)
+{
+   switch (queue->device->physical_device->kgsl_sync_impl_type) {
+   case TU_KGSL_SYNC_IMPL_TYPE_SYNCOBJ:
+      return kgsl_queue_submit_syncobj(queue, submit,
+                                       waits, wait_count,
+                                       signals, signal_count,
+                                       u_trace_submission_data);
+   }
+
+   return VK_ERROR_UNKNOWN;
 }
 
 static int
@@ -2233,12 +2250,17 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
    device->has_gpu_timestamp = kgsl_read_calibrated_ts(fd, &ts) == 0;
 
    device->submitqueue_priority_count = 1;
-   
-   device->timeline_type = vk_sync_timeline_get_type(&vk_kgsl_sync_type);
 
-   device->sync_types[0] = &vk_kgsl_sync_type;
-   device->sync_types[1] = &device->timeline_type.sync;
-   device->sync_types[2] = NULL;
+   device->kgsl_sync_impl_type = TU_KGSL_SYNC_IMPL_TYPE_SYNCOBJ;
+
+   switch (device->kgsl_sync_impl_type) {
+   case TU_KGSL_SYNC_IMPL_TYPE_SYNCOBJ:
+      device->timeline_type = vk_sync_timeline_get_type(&vk_kgsl_sync_type);
+      device->sync_types[0] = &vk_kgsl_sync_type;
+      device->sync_types[1] = &device->timeline_type.sync;
+      device->sync_types[2] = NULL;
+      break;
+   }
 
    device->heap.size = tu_get_system_heap_size(device);
    device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
