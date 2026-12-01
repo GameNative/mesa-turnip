@@ -7733,6 +7733,8 @@ tu_CmdSetRenderingInputAttachmentIndicesKHR(
       cmd->dynamic_subpasses[1].input_count = input_count;
    }
 
+   cmd->state.dirty |= TU_CMD_DIRTY_DYNAMIC_FEEDBACK;
+
    tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
 }
 TU_GENX(tu_CmdSetRenderingInputAttachmentIndicesKHR);
@@ -7850,6 +7852,8 @@ tu_CmdBeginCustomResolveEXT(VkCommandBuffer commandBuffer,
                              &cmd->state.vk_mv,
                              cmd->state.pass, new_subpass);
    tu_emit_subpass_begin<CHIP>(cmd);
+
+   cmd->state.dirty |= TU_CMD_DIRTY_DYNAMIC_FEEDBACK;
 }
 TU_GENX(tu_CmdBeginCustomResolveEXT);
 
@@ -8793,7 +8797,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
    if (cmd->vk.dynamic_graphics_state.ds.stencil.test_enable)
       rp->drawcall_bandwidth_per_sample_sum += stencil_bandwidth * 2;
 
-   if (cmd->state.dirty & TU_CMD_DIRTY_FS)
+   if (cmd->state.dirty & (TU_CMD_DIRTY_FS | TU_CMD_DIRTY_DYNAMIC_FEEDBACK))
       tu_flush_dynamic_input_attachments<CHIP>(cmd);
 
    tu_emit_cache_flush_renderpass<CHIP>(cmd);

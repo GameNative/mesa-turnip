@@ -1053,6 +1053,8 @@ tu_init_renderpass_attachment(struct tu_device *device,
 {
    att->format = pAttachment->format;
    att->samples = samples;
+   att->user_att = VK_ATTACHMENT_UNUSED;
+
    /* for d32s8, cpp is for the depth image, and
     * att->samples will be used as the cpp for the stencil image
     */
@@ -1065,6 +1067,8 @@ tu_init_renderpass_attachment(struct tu_device *device,
 
    att->first_subpass_idx = VK_SUBPASS_EXTERNAL;
    att->last_subpass_idx = 0;
+
+   att->assume_input_attachment_feedback = vk_format_aspects(att->format);
 }
 
 static void
@@ -1434,6 +1438,7 @@ tu_setup_dynamic_attachment(struct tu_render_pass_attachment *att,
    *att = {};
    att->format = view->vk.format;
    att->samples = samples;
+   att->user_att = VK_ATTACHMENT_UNUSED;
 
    /* for d32s8, cpp is for the depth image, and
     * att->samples will be used as the cpp for the stencil image
@@ -1442,6 +1447,19 @@ tu_setup_dynamic_attachment(struct tu_render_pass_attachment *att,
       att->cpp = 4 * att->samples;
    else
       att->cpp = vk_format_get_blocksize(att->format) * att->samples;
+
+   att->assume_input_attachment_feedback = vk_format_aspects(att->format);
+}
+
+/* This assumes VK_RENDERING_LOCAL_READ_CONCURRENT_ACCESS_CONTROL_BIT_KHR is set */
+static inline bool
+tu_input_attachment_has_feedback(const VkRenderingAttachmentInfo *att_info)
+{
+   if (att_info == VK_NULL_HANDLE)
+      return false;
+
+   const VkRenderingAttachmentFlagsKHR flags = vk_get_rendering_attachment_flags(att_info);
+   return flags & VK_RENDERING_ATTACHMENT_INPUT_ATTACHMENT_FEEDBACK_BIT_KHR;
 }
 
 void
@@ -1515,6 +1533,8 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
       subpass->input_attachments[i].patch_input_gmem = true;
    }
 
+   const bool local_read_concurrent_access = info->flags & VK_RENDERING_LOCAL_READ_CONCURRENT_ACCESS_CONTROL_BIT_KHR;
+
    uint32_t a = 0;
    for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
       struct tu_render_pass_attachment *att = &pass->attachments[a];
@@ -1536,6 +1556,13 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
       VK_FROM_HANDLE(tu_image_view, view, att_info->imageView);
       tu_setup_dynamic_attachment(att, view,
                                   static_cast<VkSampleCountFlagBits>(view->image->layout->nr_samples));
+
+      if (local_read_concurrent_access) {
+         att->assume_input_attachment_feedback = VK_IMAGE_ASPECT_NONE;
+         if (tu_input_attachment_has_feedback(att_info))
+            att->assume_input_attachment_feedback = VK_IMAGE_ASPECT_COLOR_BIT;
+      }
+
       uint32_t att_idx = a++;
       bool att_is_msrtss = false;
       if (msrtss && msrtss->multisampledRenderToSingleSampledEnable &&
@@ -1631,6 +1658,18 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
          struct tu_render_pass_attachment *att = &pass->attachments[a];
          tu_setup_dynamic_attachment(att, view,
                                     static_cast<VkSampleCountFlagBits>(view->image->layout->nr_samples));
+
+         if (local_read_concurrent_access) {
+            VkImageAspectFlags flags = VK_IMAGE_ASPECT_NONE;
+
+            if (tu_input_attachment_has_feedback(info->pDepthAttachment))
+               flags |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (tu_input_attachment_has_feedback(info->pStencilAttachment))
+               flags |= VK_IMAGE_ASPECT_STENCIL_BIT;
+
+            att->assume_input_attachment_feedback = flags;
+         }
+
          uint32_t att_idx = a++;
          subpass->input_attachments[0].attachment = att_idx;
          subpass->depth_stencil_attachment.attachment = att_idx;
@@ -1840,6 +1879,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
             att->used_views = info->viewMask;
             att->resolve_views = 0;
             att->user_att = subpass->color_attachments[i].attachment;
+            att->assume_input_attachment_feedback = pass->attachments[att->user_att].assume_input_attachment_feedback;
             VkAttachmentLoadOp load_op =
                att_info->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? VK_ATTACHMENT_LOAD_OP_CLEAR :
                VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -1884,6 +1924,8 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
                att->used_views = info->viewMask;
                att->resolve_views = 0;
                att->user_att = subpass->depth_stencil_attachment.attachment;
+               att->assume_input_attachment_feedback =
+                  pass->attachments[att->user_att].assume_input_attachment_feedback;
                subpass->depth_stencil_attachment.attachment = att_idx;
                subpass->input_attachments[0].attachment = att_idx;
                att->will_be_resolved =
@@ -1905,6 +1947,8 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
    tu_render_pass_gmem_config(pass, device->physical_device);
    tu_render_pass_bandwidth_config(pass);
    tu_render_pass_calc_views(pass);
+
+   cmd_buffer->state.dirty |= TU_CMD_DIRTY_DYNAMIC_FEEDBACK;
 }
 
 void
@@ -1952,12 +1996,15 @@ tu_setup_dynamic_inheritance(struct tu_cmd_buffer *cmd_buffer,
 
       att->format = format;
       att->samples = subpass->samples;
+      att->user_att = VK_ATTACHMENT_UNUSED;
       subpass->color_attachments[i].attachment = a++;
 
       /* conservatively assume that the attachment may be conditionally
        * loaded/stored.
        */
       att->cond_load_allowed = att->cond_store_allowed = true;
+
+      att->assume_input_attachment_feedback = vk_format_aspects(att->format);
    }
 
    VkFormat depth_format =
@@ -1972,10 +2019,12 @@ tu_setup_dynamic_inheritance(struct tu_cmd_buffer *cmd_buffer,
       att->format = depth_format != VK_FORMAT_UNDEFINED ?
          depth_format : stencil_format;
       att->samples = subpass->samples;
+      att->user_att = VK_ATTACHMENT_UNUSED;
       subpass->depth_stencil_attachment.attachment = a++;
       subpass->depth_used = depth_format != VK_FORMAT_UNDEFINED;
       subpass->stencil_used = stencil_format != VK_FORMAT_UNDEFINED;
       att->cond_load_allowed = att->cond_store_allowed = true;
+      att->assume_input_attachment_feedback = vk_format_aspects(att->format);
    } else {
       subpass->depth_stencil_attachment.attachment = VK_ATTACHMENT_UNUSED;
       subpass->depth_used = false;
