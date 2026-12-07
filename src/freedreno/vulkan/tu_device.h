@@ -318,6 +318,10 @@ struct tu_device
    uint32_t device_idx;
    int fd;
 
+   /* Indexed-draw split for the Cyberpunk 2077 hang workaround. */
+   bool split_indexed_draws;
+   uint32_t indexed_draw_chunk;
+
    struct ir3_compiler *compiler;
 
    /* Backup in-memory cache to be used if the app doesn't provide one */

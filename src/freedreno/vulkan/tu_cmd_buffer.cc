@@ -9637,6 +9637,36 @@ tu_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
 }
 TU_GENX(tu_CmdDrawMultiEXT);
 
+/* Splitting must preserve primitive assembly and shader side effects. */
+template <chip CHIP>
+static bool
+tu_indexed_draw_can_split(struct tu_cmd_buffer *cmd,
+                          uint32_t indexCount,
+                          uint32_t instanceCount)
+{
+   if (CHIP < A8XX || !cmd->device->split_indexed_draws ||
+       instanceCount != 1 || indexCount <= cmd->device->indexed_draw_chunk)
+      return false;
+
+   const struct vk_dynamic_graphics_state *ds = &cmd->vk.dynamic_graphics_state;
+   if (ds->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+       ds->ia.primitive_restart_enable)
+      return false;
+
+   if (cmd->state.shaders[MESA_SHADER_TESS_CTRL]->variant ||
+       cmd->state.shaders[MESA_SHADER_GEOMETRY]->variant)
+      return false;
+
+   const struct ir3_shader_variant *vs =
+      cmd->state.shaders[MESA_SHADER_VERTEX]->variant;
+   if (!vs || !vs->has_no_side_effects || vs->stream_output.num_outputs)
+      return false;
+
+   const struct ir3_shader_variant *fs =
+      cmd->state.shaders[MESA_SHADER_FRAGMENT]->variant;
+   return !fs || !fs->reads_primid;
+}
+
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdDrawIndexed(VkCommandBuffer commandBuffer,
@@ -9679,6 +9709,24 @@ tu_CmdDrawIndexed(VkCommandBuffer commandBuffer,
    tu6_emit_vs_params(cmd, NULL, 0, vertexOffset, firstInstance);
 
    tu6_draw_common<CHIP>(cmd, cs, true, indexCount);
+
+   if (tu_indexed_draw_can_split<CHIP>(cmd, indexCount, instanceCount)) {
+      const uint32_t chunk = cmd->device->indexed_draw_chunk;
+      for (uint32_t offset = 0; offset < indexCount;) {
+         const uint32_t count = MIN2(chunk, indexCount - offset);
+         tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 7);
+         tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
+         tu_cs_emit(cs, 1);
+         tu_cs_emit(cs, count);
+         tu_cs_emit(cs, firstIndex + offset);
+         tu_cs_emit_qw(cs, cmd->state.index_va);
+         tu_cs_emit(cs, cmd->state.max_index_count);
+         tu_cs_emit_pkt7(cs, CP_WAIT_FOR_IDLE, 0);
+         offset += count;
+      }
+      trace_end_draw(&cmd->rp_trace, cs);
+      return;
+   }
 
    tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 7);
    tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));

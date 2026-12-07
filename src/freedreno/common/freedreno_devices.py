@@ -1601,7 +1601,8 @@ add_gpus([
         GPUId(chip_id=0x44050100, name="Adreno (TM) 831"), # KGSL
     ], A6xxGPUInfo(
         CHIP.A8XX,
-        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1, a8xx_vpc_cache_lg],
+        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1, a8xx_vpc_cache_lg,
+         GPUProps(has_indexed_draw_split_quirk = True)],
         gmem_size = 12 * 1024 * 1024,
         num_ccu = 6,
         num_slices = 3,
