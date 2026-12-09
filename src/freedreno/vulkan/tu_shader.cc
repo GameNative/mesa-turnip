@@ -237,6 +237,36 @@ tu_spirv_to_nir(struct tu_device *dev,
       nir_print_shader(nir, stderr);
    }
 
+   /* VK_KHR_fragment_shader_barycentric, per-vertex (PerVertexKHR) inputs.
+    *
+    * Implemented in ir3_nir_lower_pervertex_input(), which interpolates the
+    * input at each triangle corner -- an exact way to get the raw attribute.
+    * That works for attributes that live in the varying space, i.e. the user
+    * slots VARYING_SLOT_VAR0 and up.  Builtin slots do not go through it:
+    * tu_link_shaders() gives, for example, VARYING_SLOT_POS a varying
+    * location of its own (position_loc) rather than the location the
+    * fragment input's base is computed from, and setup_input() rejects that
+    * slot for fragment shaders.  Refuse only those, so a shader reading
+    * gl_Position[] per-vertex still gets a clean VK_ERROR_FEATURE_NOT_PRESENT
+    * instead of a wrong value or a compile failure.
+    */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      bool per_vertex_builtin = false;
+
+      nir_foreach_variable_in_shader(var, nir) {
+         if (var->data.per_vertex && var->data.location < VARYING_SLOT_VAR0)
+            per_vertex_builtin = true;
+      }
+
+      if (per_vertex_builtin) {
+         mesa_loge("tu: per-vertex (PerVertexKHR) access to a builtin "
+                   "fragment input is not supported by this driver");
+         *fail_result = VK_ERROR_FEATURE_NOT_PRESENT;
+         ralloc_free(nir);
+         return NULL;
+      }
+   }
+
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 
    /* Older glslang missing bf6efd0316d8 ("SPV: Fix #2293: keep relaxed

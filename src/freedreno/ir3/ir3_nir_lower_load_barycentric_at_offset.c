@@ -125,3 +125,108 @@ ir3_nir_lower_barycentric_coord_at_offset(nir_shader *shader)
       shader, ir3_nir_lower_barycentric_coord_at_offset_instr,
       nir_metadata_control_flow, NULL);
 }
+
+/**
+ * VK_KHR_fragment_shader_barycentric, PerVertexKHR fragment inputs.
+ *
+ * nir_lower_io turns a PerVertexKHR-decorated fragment input into
+ * nir_intrinsic_load_input_vertex, whose src[0] is the triangle corner
+ * (0, 1 or 2) and whose src[1] is the varying offset.  This driver has no
+ * per-vertex fetch: the interpolator is the only source of varying values.
+ * But the interpolator can be asked to interpolate at any point, and at a
+ * triangle corner the interpolated value *is* the raw per-vertex attribute.
+ * The barycentric triple is (1, 0, 0), (0, 1, 0) or (0, 0, 1) there, so the
+ * weighted sum has exactly one non-zero term and the perspective divide
+ * cancels -- numerator and denominator are both scaled by 1/w of that same
+ * vertex.  So the corner value is the attribute itself, exactly, in either
+ * interpolation mode.
+ *
+ * The pair the interpolator takes is (w1, w2) -- it forms
+ * (1 - i - j) * v0 + i * v1 + j * v2 -- so the three corners are (0, 0),
+ * (1, 0) and (0, 1).  This is the same materialisation the vendor driver
+ * does: its create_frag_barycentric_coord builds the coordinate pair out of
+ * the immediates 1.0f and 0.0f for exactly this purpose.
+ *
+ * Each per-vertex load therefore becomes up to three ordinary interpolated
+ * loads, one per corner, plus a select on the vertex index.  A constant
+ * index -- what v[0], v[1], v[2] compile to -- folds to a single load.
+ */
+static nir_def *
+pervertex_corner_coord(nir_builder *b, unsigned vtx)
+{
+   static const float coords[3][2] = {
+      { 0.0f, 0.0f }, /* vertex 0: (w0, w1, w2) = (1, 0, 0) */
+      { 1.0f, 0.0f }, /* vertex 1 */
+      { 0.0f, 1.0f }, /* vertex 2 */
+   };
+
+   return nir_imm_vec2(b, coords[vtx][0], coords[vtx][1]);
+}
+
+static nir_def *
+pervertex_corner_load(nir_builder *b, nir_intrinsic_instr *intr, unsigned vtx)
+{
+   nir_io_semantics semantics = nir_intrinsic_io_semantics(intr);
+
+   /* Only load_input_vertex is allowed to carry this; the load being replaced
+    * is the one that has it.
+    */
+   semantics.interp_explicit_strict = false;
+
+   return nir_load_interpolated_input(
+      b, intr->def.num_components, intr->def.bit_size,
+      pervertex_corner_coord(b, vtx), nir_imm_int(b, 0),
+      .base = nir_intrinsic_base(intr),
+      .component = nir_intrinsic_component(intr),
+      .dest_type = nir_intrinsic_dest_type(intr),
+      .io_semantics = semantics);
+}
+
+static bool
+lower_pervertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   /* per_vertex_input is the form nir_lower_io emits for a per-vertex input
+    * that is flat-qualified, which PerVertexKHR allows; either way src[0] is
+    * the corner and src[1] the varying offset.
+    */
+   if (intr->intrinsic != nir_intrinsic_load_input_vertex &&
+       intr->intrinsic != nir_intrinsic_load_per_vertex_input)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *value;
+   nir_scalar vertex = nir_scalar_resolved(intr->src[0].ssa, 0);
+
+   if (nir_scalar_is_const(vertex)) {
+      unsigned vtx = nir_scalar_as_uint(vertex);
+
+      /* An index outside 0..2 is undefined in Vulkan.  Clamp it so an
+       * ill-formed shader cannot make the compiler read past the corner
+       * table, rather than inventing a value for it.
+       */
+      value = pervertex_corner_load(b, intr, vtx > 2 ? 2 : vtx);
+   } else {
+      nir_def *corners[3];
+
+      for (unsigned vtx = 0; vtx < 3; vtx++)
+         corners[vtx] = pervertex_corner_load(b, intr, vtx);
+
+      value = nir_bcsel(b, nir_ieq_imm(b, intr->src[0].ssa, 0), corners[0],
+                        nir_bcsel(b, nir_ieq_imm(b, intr->src[0].ssa, 1),
+                                  corners[1], corners[2]));
+   }
+
+   nir_def_replace(&intr->def, value);
+
+   return true;
+}
+
+bool
+ir3_nir_lower_pervertex_input(nir_shader *shader)
+{
+   assert(shader->info.stage == MESA_SHADER_FRAGMENT);
+
+   return nir_shader_intrinsics_pass(shader, lower_pervertex_input,
+                                     nir_metadata_control_flow, NULL);
+}

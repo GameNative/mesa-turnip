@@ -5357,8 +5357,11 @@ setup_input(struct ir3_context *ctx, nir_intrinsic_instr *intr)
    if (ctx->so->type == MESA_SHADER_FRAGMENT &&
        (BITFIELD64_BIT(slot) & VARYING_BITS_COLOR) &&
        intr->intrinsic == nir_intrinsic_load_interpolated_input) {
-      nir_intrinsic_instr *baryc = nir_def_as_intrinsic(intr->src[0].ssa);
-      if (nir_intrinsic_interp_mode(baryc) == INTERP_MODE_NONE)
+      /* A coordinate the driver lowered is a plain vec2, not a barycentric
+       * intrinsic, and carries no interpolation mode to read here.
+       */
+      nir_intrinsic_instr *baryc = nir_src_as_intrinsic(intr->src[0]);
+      if (baryc && nir_intrinsic_interp_mode(baryc) == INTERP_MODE_NONE)
          so->inputs[n].rasterflat = true;
    }
 
