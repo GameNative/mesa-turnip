@@ -2251,11 +2251,10 @@ tu8_emit_mesh_vpc(struct tu_cs *cs, const struct tu_mesh_layout *l,
       .sysval_regs_count = tu_fs_sysval_regs(fs),
       .defer_wave_alloc_dis = true,
       .evict_buf_mode = 1,
+      .num_total_var = total,
       .wave_pair_mode = fs->compiler->info->props.has_fs_wave_pair_mode
                            ? A8XX_WAVE_PAIR_ENABLE
-                           : A8XX_WAVE_PAIR_DISABLE,
-      /* NUM_TOTAL_VAR */
-      .dword = total << 13));
+                           : A8XX_WAVE_PAIR_DISABLE));
 
    crb.flush();
 

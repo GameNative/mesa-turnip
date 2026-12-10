@@ -2789,9 +2789,9 @@ tu_fs_sysval_regs(const struct ir3_shader_variant *fs)
    uint32_t sysval_regs = 0;
 
    for (unsigned i = 0; i < IJ_COUNT; i++) {
-      uint32_t regid =
-         ir3_find_sysval_regid(fs, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL + i);
-      if (VALIDREG(regid))
+      uint32_t ij_regid = ir3_find_sysval_regid(
+         fs, (gl_system_value) (SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL + i));
+      if (VALIDREG(ij_regid))
          sysval_regs += i == IJ_PERSP_CENTER_RHW ? 1 : 2;
    }
 
