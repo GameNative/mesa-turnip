@@ -5364,6 +5364,45 @@ setup_input(struct ir3_context *ctx, nir_intrinsic_instr *intr)
    }
 }
 
+/* Location in components of input i when the fragment shader is used with a
+ * native mesh shader, or -1 if the mesh shader does not fix it.
+ */
+static int
+mesh_input_loc(const struct ir3_shader_variant *so, unsigned i)
+{
+   const struct ir3_shader_key *key = &so->key;
+   unsigned slot = so->inputs[i].slot;
+
+   if (slot >= VARYING_SLOT_VAR0 && slot < VARYING_SLOT_VAR0 + 32) {
+      unsigned var = slot - VARYING_SLOT_VAR0;
+      if (key->mesh.var[var])
+         return key->mesh.var[var] - 1;
+      if (so->inputs[i].per_prim)
+         return key->mesh.prim_start + 4 * var;
+      return -1;
+   }
+
+   switch (slot) {
+   case VARYING_SLOT_CLIP_DIST0:
+   case VARYING_SLOT_CLIP_DIST1:
+   case VARYING_SLOT_CULL_DIST0:
+   case VARYING_SLOT_CULL_DIST1:
+      if (key->mesh.clip_cull[slot - VARYING_SLOT_CLIP_DIST0])
+         return key->mesh.clip_cull[slot - VARYING_SLOT_CLIP_DIST0] - 1;
+      return -1;
+   case VARYING_SLOT_PRIMITIVE_ID:
+      if (key->mesh.primitive_id)
+         return key->mesh.primitive_id - 1;
+      return key->mesh.prim_start;
+   case VARYING_SLOT_LAYER:
+      return 4 * key->mesh.layer_reg;
+   case VARYING_SLOT_VIEWPORT:
+      return 4 * key->mesh.layer_reg + 1;
+   default:
+      return -1;
+   }
+}
+
 /* Initially we assign non-packed inloc's for varyings, as we don't really
  * know up-front which components will be unused.  After all the compilation
  * stages we scan the shader to see which components are actually used, and
@@ -5422,13 +5461,25 @@ pack_inlocs(struct ir3_context *ctx)
 
    so->varying_in = 0;
 
+   /* With fixed locations, inputs without one are packed after the last
+    * fixed location.
+    */
+   if (so->key.mesh_inlocs) {
+      for (unsigned i = 0; i < so->inputs_count; i++) {
+         int loc = mesh_input_loc(so, i);
+         if (loc >= 0 && used_components[i])
+            inloc = MAX2(inloc, loc + util_last_bit(used_components[i]));
+      }
+   }
+
    for (unsigned i = 0; i < so->inputs_count; i++) {
       unsigned compmask = 0, maxcomp = 0;
+      int mesh_loc = so->key.mesh_inlocs ? mesh_input_loc(so, i) : -1;
 
-      if (so->inputs[i].per_prim)
+      if (so->inputs[i].per_prim && mesh_loc < 0 && !so->key.mesh_inlocs)
          continue;
 
-      so->inputs[i].inloc = inloc;
+      so->inputs[i].inloc = mesh_loc >= 0 ? mesh_loc : inloc;
       so->inputs[i].bary = false;
 
       if (so->inputs[i].slot == VARYING_SLOT_CLIP_DIST0 ||
@@ -5457,7 +5508,8 @@ pack_inlocs(struct ir3_context *ctx)
       if (so->inputs[i].bary) {
          so->varying_in++;
          so->inputs[i].compmask = (1 << maxcomp) - 1;
-         inloc += maxcomp;
+         if (mesh_loc < 0)
+            inloc += maxcomp;
       }
    }
 
@@ -6406,7 +6458,8 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
     * transform feedback. Ideally we'd delete this, but a5xx and earlier seem to
     * be broken without it.
     */
-   if (so->type == MESA_SHADER_FRAGMENT && ctx->compiler->gen < 6)
+   if (so->type == MESA_SHADER_FRAGMENT &&
+       (ctx->compiler->gen < 6 || so->key.mesh_inlocs))
       pack_inlocs(ctx);
 
    /*

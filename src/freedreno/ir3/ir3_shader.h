@@ -466,9 +466,30 @@ struct ir3_shader_key {
           * SYSTEM_VALUE_VIEW_INDEX sysval.
           */
          unsigned sw_multiview : 1;
+
+         /* Fragment shader used with a native mesh shader: the input
+          * locations are fixed by the mesh shader's output layout and are
+          * given by the mesh_inlocs fields below.
+          */
+         unsigned mesh_inlocs : 1;
       };
       uint32_t global;
    };
+
+   /* Valid when mesh_inlocs is set.  Locations are in components; the
+    * per-slot tables store the location plus one, with zero meaning that the
+    * mesh shader does not provide the slot.
+    */
+   struct {
+      /* First component of the per-primitive varyings. */
+      uint8_t prim_start;
+      /* Register of gl_Layer; gl_ViewportIndex is the component after it. */
+      uint8_t layer_reg;
+      uint8_t var[32];
+      /* CLIP_DIST0, CLIP_DIST1, CULL_DIST0, CULL_DIST1 */
+      uint8_t clip_cull[4];
+      uint8_t primitive_id;
+   } mesh;
 
    /* bitmask of ms shifts (a3xx) */
    uint32_t vsamples, fsamples;
@@ -519,7 +540,11 @@ ir3_shader_key_equal(const struct ir3_shader_key *a,
    /* slow-path if we need to check {v,f}saturate_{s,t,r} */
    if (a->has_per_samp || b->has_per_samp)
       return memcmp(a, b, sizeof(struct ir3_shader_key)) == 0;
-   return a->global == b->global;
+   if (a->global != b->global)
+      return false;
+   if (a->mesh_inlocs)
+      return memcmp(&a->mesh, &b->mesh, sizeof(a->mesh)) == 0;
+   return true;
 }
 
 /* will the two keys produce different lowering for a fragment shader? */
@@ -542,6 +567,11 @@ ir3_shader_key_changes_fs(struct ir3_shader_key *key,
       return true;
 
    if (last_key->safe_constlen != key->safe_constlen)
+      return true;
+
+   if (last_key->mesh_inlocs != key->mesh_inlocs ||
+       (key->mesh_inlocs &&
+        memcmp(&last_key->mesh, &key->mesh, sizeof(key->mesh))))
       return true;
 
    return false;
