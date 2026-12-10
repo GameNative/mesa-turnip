@@ -365,6 +365,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
       .EXT_fragment_density_map = true,
       .EXT_fragment_density_map_offset = true,
+      .EXT_fragment_shader_interlock = device->info->chip >= 8,
       .EXT_frame_boundary = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
@@ -814,6 +815,11 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->extendedDynamicState3CoverageReductionMode = false;
    features->extendedDynamicState3RepresentativeFragmentTestEnable = false;
    features->extendedDynamicState3ColorBlendAdvanced = false;
+
+   /* VK_EXT_fragment_shader_interlock */
+   features->fragmentShaderSampleInterlock = pdevice->info->chip >= 8;
+   features->fragmentShaderPixelInterlock = pdevice->info->chip >= 8;
+   features->fragmentShaderShadingRateInterlock = pdevice->info->chip >= 8;
 
    /* VK_EXT_frame_boundary */
    features->frameBoundary = true;
@@ -1429,7 +1435,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->fragmentShadingRateWithSampleMask = true;
    props->fragmentShadingRateWithShaderSampleMask = true;
    props->fragmentShadingRateWithConservativeRasterization = true;
-   props->fragmentShadingRateWithFragmentShaderInterlock = false;
+   props->fragmentShadingRateWithFragmentShaderInterlock =
+      pdevice->info->chip >= 8;
    props->fragmentShadingRateWithCustomSampleLocations = true;
    props->fragmentShadingRateStrictMultiplyCombiner = true;
 
