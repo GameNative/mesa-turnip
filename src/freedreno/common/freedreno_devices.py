@@ -1742,7 +1742,6 @@ add_gpus([
     ))
 
 add_gpus([
-        GPUId(chip_id=0xffff44051431, name="Adreno (TM) 850"),
         GPUId(chip_id=0xffff44041430, name="Adreno (TM) 845"),
     ], A6xxGPUInfo(
         CHIP.A8XX,
@@ -1761,6 +1760,35 @@ add_gpus([
         wave_granularity = 2,
         fibers_per_sp = 128 * 2 * 16,
         raw_magic_regs = a8xx_rb_fdm_raw_magic_regs,
+    ))
+
+# Adreno 850 is the 840 configuration with a different PC_UNKNOWN_980B
+# value and RB_RESOLVE_CR_CNTL set.
+a850_raw_magic_regs = [
+        [r[0], 0x00c00280] if r[0] == A6XXRegs.REG_A8XX_PC_UNKNOWN_980B else r
+        for r in a8xx_base_raw_magic_regs
+    ] + [
+        [A6XXRegs.REG_A8XX_RB_RESOLVE_CR_CNTL, 0x00000001],
+    ]
+
+add_gpus([
+        GPUId(chip_id=0xffff44051431, name="Adreno (TM) 850"),
+        GPUId(chip_id=0xffff440514ff, name="Adreno (TM) 850"),
+    ], A6xxGPUInfo(
+        CHIP.A8XX,
+        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2, a8xx_vpc_cache_lg,
+         GPUProps(shading_rate_matches_vk = True)],
+        num_ccu = 6,
+        num_slices = 3,
+        tile_align_w = 96,
+        tile_align_h = 32,
+        tile_max_w = 16416,
+        tile_max_h = 16384,
+        num_vsc_pipes = 32,
+        cs_shared_mem_size = 32 * 1024,
+        wave_granularity = 2,
+        fibers_per_sp = 64 * 2 * 32,
+        raw_magic_regs = a850_raw_magic_regs,
     ))
 
 if __name__ == "__main__":
