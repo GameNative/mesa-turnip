@@ -652,6 +652,11 @@ struct tu_cmd_state
     */
    uint32_t prim_counters_running;
 
+   /* Set once a pipeline statistics or primitives generated query has begun
+    * in this command buffer. Native mesh draws pass it to the AQE.
+    */
+   bool prim_queries_started;
+
    bool prim_generated_query_running_before_rp;
    bool vtx_stats_query_running_before_rp;
    bool xfb_query_running_before_rp;

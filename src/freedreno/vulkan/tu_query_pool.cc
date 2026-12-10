@@ -39,6 +39,18 @@
  */
 #define STAT_COUNT ((__COUNTER_REG(A6XX, CSINVOCATIONS).reg - __COUNTER_REG(A6XX, IAVERTICES).reg) / 2 + 1)
 
+/* gen8 adds the task and mesh shader counters after CSINVOCATIONS, so it
+ * reads three more values. Query slots are sized for the largest count.
+ */
+#define MAX_STAT_COUNT ((__COUNTER_REG(A8XX, MSPRIMITIVES).reg - __COUNTER_REG(A8XX, IAVERTICES).reg) / 2 + 1)
+
+template <chip CHIP>
+static constexpr unsigned
+stat_count(void)
+{
+   return CHIP >= A8XX ? MAX_STAT_COUNT : STAT_COUNT;
+}
+
 struct alignas(8) query_slot {
    alignas(8) uint64_t available;
 } PACKED;
@@ -64,10 +76,10 @@ struct alignas(8) primitive_slot_value {
 
 struct alignas(8) pipeline_stat_query_slot {
    struct query_slot common;
-   uint64_t results[STAT_COUNT];
+   uint64_t results[MAX_STAT_COUNT];
 
-   uint64_t begin[STAT_COUNT];
-   uint64_t end[STAT_COUNT];
+   uint64_t begin[MAX_STAT_COUNT];
+   uint64_t end[MAX_STAT_COUNT];
 } PACKED;
 
 struct alignas(8) primitive_query_slot {
@@ -340,6 +352,7 @@ tu_CreateQueryPool(VkDevice _device,
       slot_size = sizeof(struct primitive_query_slot);
       break;
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
       slot_size = sizeof(struct primitives_generated_query_slot);
       break;
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR: {
@@ -514,6 +527,7 @@ get_result_count(struct tu_query_pool *pool)
    case VK_QUERY_TYPE_OCCLUSION:
    case VK_QUERY_TYPE_TIMESTAMP:
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
@@ -567,6 +581,14 @@ statistics_index(uint32_t *statistics)
       return COUNTER_OFFSET(DSINVOCATIONS);
    case VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT:
       return COUNTER_OFFSET(CSINVOCATIONS);
+   case VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT:
+      if constexpr (CHIP >= A8XX)
+         return COUNTER_OFFSET(ASINVOCATIONS);
+      return 0;
+   case VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT:
+      if constexpr (CHIP >= A8XX)
+         return COUNTER_OFFSET(MSINVOCATIONS);
+      return 0;
    default:
       return 0;
    }
@@ -584,7 +606,9 @@ is_pipeline_query_with_vertex_stage(uint32_t pipeline_statistics)
            VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
            VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
            VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT |
-           VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT);
+           VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT |
+           VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT |
+           VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT);
 }
 
 static bool
@@ -811,6 +835,7 @@ tu_GetQueryPoolResults(VkDevice _device,
    case VK_QUERY_TYPE_TIMESTAMP:
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
@@ -971,6 +996,7 @@ tu_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
    case VK_QUERY_TYPE_TIMESTAMP:
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
@@ -1066,6 +1092,7 @@ tu_CmdResetQueryPool(VkCommandBuffer commandBuffer,
    case VK_QUERY_TYPE_OCCLUSION:
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
@@ -1179,6 +1206,8 @@ emit_begin_stat_query(struct tu_cmd_buffer *cmdbuf,
    struct tu_cs *cs = cmdbuf->state.pass ? &cmdbuf->draw_cs : &cmdbuf->cs;
    uint64_t begin_iova = pipeline_stat_query_iova(pool, query, begin, 0);
 
+   cmdbuf->state.prim_queries_started = true;
+
    if (is_pipeline_query_with_vertex_stage(pool->vk.pipeline_statistics)) {
       bool need_cond_exec = cmdbuf->state.pass && cmdbuf->state.prim_counters_running;
       cmdbuf->state.prim_counters_running++;
@@ -1233,7 +1262,7 @@ emit_begin_stat_query(struct tu_cmd_buffer *cmdbuf,
    emit_counter_barrier<CHIP>(cs);
 
    cs->reg_to_mem(begin_iova, COUNTER_REG(IAVERTICES), {
-      .cnt = STAT_COUNT * 2,
+      .cnt = stat_count<CHIP>() * 2,
       .is_64b = true,
    });
 }
@@ -1435,6 +1464,7 @@ emit_begin_prim_generated_query(struct tu_cmd_buffer *cmdbuf,
    }
 
    cmdbuf->state.prim_counters_running++;
+   cmdbuf->state.prim_queries_started = true;
 
    if (cmdbuf->state.pass) {
       /* Primitives that passed all tests are still counted in in each
@@ -1483,6 +1513,7 @@ tu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
       emit_begin_xfb_query<CHIP>(cmdbuf, pool, query, index);
       break;
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
       emit_begin_prim_generated_query<CHIP>(cmdbuf, pool, query);
       break;
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
@@ -1881,11 +1912,11 @@ emit_end_stat_query(struct tu_cmd_buffer *cmdbuf,
    emit_counter_barrier<CHIP>(cs);
 
    cs->reg_to_mem(end_iova, COUNTER_REG(IAVERTICES), {
-      .cnt = STAT_COUNT * 2,
+      .cnt = stat_count<CHIP>() * 2,
       .is_64b = true,
    });
 
-   for (int i = 0; i < STAT_COUNT; i++) {
+   for (int i = 0; i < stat_count<CHIP>(); i++) {
       result_iova = query_result_iova(pool, query, uint64_t, i);
       stat_start_iova = pipeline_stat_query_iova(pool, query, begin, i);
       stat_stop_iova = pipeline_stat_query_iova(pool, query, end, i);
@@ -2253,6 +2284,7 @@ tu_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer,
       emit_end_xfb_query<CHIP>(cmdbuf, pool, query, index);
       break;
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
       emit_end_prim_generated_query<CHIP>(cmdbuf, pool, query);
       break;
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:

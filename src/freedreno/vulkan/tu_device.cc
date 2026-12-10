@@ -1007,7 +1007,8 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->primitiveFragmentShadingRateMeshShader =
       pdevice->mesh_shader_mode == TU_MESH_SHADER_NATIVE &&
       pdevice->info->props.has_primitive_shading_rate;
-   features->meshShaderQueries = false;
+   features->meshShaderQueries =
+      pdevice->mesh_shader_mode == TU_MESH_SHADER_NATIVE;
 }
 
 static void

@@ -10041,7 +10041,7 @@ tu_emit_mesh_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 
    tu_cs_emit_qw(cs, cmd->state.program->mesh_shader_descriptor);
    tu_cs_emit(cs, 0); /* PC_MESH_STEREO_RENDERING_CNTL */
-   tu_cs_emit(cs, 0); /* unknown */
+   tu_cs_emit(cs, cmd->state.prim_queries_started);
    tu_cs_emit(cs, layout->task_chunk_count);
    tu_cs_emit(cs, layout->mesh_chunk_count);
    tu_cs_emit_qw(cs, sysmem_base + layout->prim_count_offset);
