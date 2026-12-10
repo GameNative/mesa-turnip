@@ -478,6 +478,13 @@ struct ir3_shader_key {
           * for the barycentric coordinate and per-vertex inputs (a8xx+).
           */
          unsigned bary_verts_per_prim : 2;
+
+         /* The provoking vertex is the last vertex of the primitive.  Flat
+          * inputs of a fragment shader that also reads per-vertex inputs are
+          * then read from vertex bary_verts_per_prim - 1, because VPC uses
+          * D3D vertex ordering for such shaders (a8xx+).
+          */
+         unsigned provoking_vtx_last : 1;
       };
       uint32_t global;
    };
@@ -585,6 +592,9 @@ ir3_shader_key_changes_fs(struct ir3_shader_key *key,
       return true;
 
    if (last_key->bary_verts_per_prim != key->bary_verts_per_prim)
+      return true;
+
+   if (last_key->provoking_vtx_last != key->provoking_vtx_last)
       return true;
 
    return false;
@@ -923,6 +933,11 @@ struct ir3_shader_variant {
 
    /* The shader reads per-vertex inputs with ldlv. */
    bool per_vertex_inputs;
+
+   /* Flat inputs are read from the last vertex of the primitive, see
+    * ir3_shader_key::provoking_vtx_last.
+    */
+   bool flat_from_last_vertex;
 
    /* sum of input components (scalar).  For frag shaders, it only counts
     * the varying inputs:

@@ -2543,6 +2543,23 @@ tu_nir_cache_insert(struct vk_pipeline_cache *cache,
    return container_of(object, struct tu_nir_shaders, base);
 }
 
+/* Vertices per primitive of a topology, for the fragment shader key. */
+static unsigned
+tu_vertices_per_primitive(VkPrimitiveTopology topology)
+{
+   switch (topology) {
+   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+      return 1;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
+      return 2;
+   default:
+      return 3;
+   }
+}
+
 static VkResult
 tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
                                     struct tu_pipeline *pipeline)
@@ -2560,9 +2577,20 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       builder->create_flags &
       VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
 
+   /* On a8xx, a fragment shader library that reads per-vertex inputs or the
+    * barycentric coordinate is recompiled at link time with the provoking
+    * vertex and primitive type of the complete pipeline, so libraries keep
+    * the NIR of their fragment and mesh shaders.
+    */
+   const bool link_fs_primitive_key =
+      builder->device->physical_device->info->chip >= 8;
+
    bool retain_nir =
-      builder->create_flags &
-      VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
+      (builder->create_flags &
+       VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT) ||
+      (link_fs_primitive_key && !pipeline_contains_all_shader_state(pipeline) &&
+       (builder->active_stages &
+        (VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_MESH_BIT_EXT)));
 
    int64_t pipeline_start = os_time_get_nano();
 
@@ -2688,8 +2716,31 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       }
    }
 
-   if (builder->create_flags &
-       VK_PIPELINE_CREATE_2_LINK_TIME_OPTIMIZATION_BIT_EXT) {
+   /* A fragment shader that reads per-vertex inputs or the barycentric
+    * coordinate depends on the primitive type and the provoking vertex.
+    */
+   bool link_fs_primitive = false;
+   if (link_fs_primitive_key &&
+       (pipeline_contains_all_shader_state(pipeline) ||
+        (builder->state &
+         (VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
+          VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)) ==
+           (VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
+            VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT))) {
+      for (unsigned i = 0; i < builder->num_libraries; i++) {
+         const struct tu_shader *fs =
+            builder->libraries[i]->base.shaders[MESA_SHADER_FRAGMENT];
+         if (fs && fs->variant &&
+             (fs->variant->per_vertex_inputs || fs->variant->bary_coord)) {
+            link_fs_primitive = true;
+            break;
+         }
+      }
+   }
+
+   if ((builder->create_flags &
+        VK_PIPELINE_CREATE_2_LINK_TIME_OPTIMIZATION_BIT_EXT) ||
+       link_fs_primitive) {
       for (unsigned i = 0; i < builder->num_libraries; i++) {
          struct tu_graphics_lib_pipeline *library = builder->libraries[i];
 
@@ -2702,6 +2753,19 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
                must_compile = true;
             }
          }
+      }
+   }
+
+   if (link_fs_primitive) {
+      if (builder->graphics_state.rs) {
+         keys[MESA_SHADER_FRAGMENT].provoking_vtx_last =
+            builder->graphics_state.rs->provoking_vertex ==
+            VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+      }
+      if (builder->graphics_state.ia) {
+         keys[MESA_SHADER_FRAGMENT].verts_per_prim =
+            tu_vertices_per_primitive(
+               builder->graphics_state.ia->primitive_topology);
       }
    }
 
@@ -2820,9 +2884,7 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
        * successful cache hit. If we only have a "partial" cache hit, then we
        * still need to recompile in order to get the NIR.
        */
-      if (cache_hit &&
-          (builder->create_flags &
-           VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT)) {
+      if (cache_hit && retain_nir) {
          bool nir_application_cache_hit = false;
          nir_shaders =
             tu_nir_cache_lookup(builder->cache, &nir_blake3,

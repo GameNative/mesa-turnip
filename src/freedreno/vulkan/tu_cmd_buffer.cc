@@ -10530,8 +10530,18 @@ tu8_mesh_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
       VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
    uint32_t pc_cntl = PC_CNTL(CHIP, .provoking_vtx_last = provoking_vtx_last,
                               .d3d_vertex_ordering = !provoking_vtx_last).value;
+   /* As for other draws, VPC keeps D3D vertex ordering for the per-vertex
+    * inputs and barycentric coordinate with the provoking vertex last, the
+    * fragment shader reads flat inputs from the last vertex then.
+    */
+   const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+   bool fs_per_vertex = fs && fs->variant &&
+      (fs->variant->per_vertex_inputs || fs->variant->bary_coord);
+   uint32_t vpc_pc_cntl = fs_per_vertex && provoking_vtx_last
+      ? PC_CNTL(CHIP, .d3d_vertex_ordering = true).value
+      : pc_cntl;
    tu_cs_emit_regs(cs, PC_CNTL(CHIP, .dword = pc_cntl));
-   tu_cs_emit_regs(cs, VPC_PC_CNTL(CHIP, .dword = pc_cntl));
+   tu_cs_emit_regs(cs, VPC_PC_CNTL(CHIP, .dword = vpc_pc_cntl));
    /* Make the next draw emit its own PC_CNTL. */
    BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
               MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX);

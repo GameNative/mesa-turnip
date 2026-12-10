@@ -2691,6 +2691,10 @@ static void setup_input(struct ir3_context *ctx, nir_intrinsic_instr *intr);
 static void setup_per_vertex_input(struct ir3_context *ctx,
                                    nir_intrinsic_instr *intr,
                                    struct ir3_instruction **dst);
+static bool setup_flat_input_from_last_vertex(struct ir3_context *ctx,
+                                              nir_intrinsic_instr *intr,
+                                              struct ir3_instruction **dst);
+static bool reads_per_vertex_inputs(nir_shader *s);
 static void setup_output(struct ir3_context *ctx, nir_intrinsic_instr *intr);
 
 static struct ir3_instruction *
@@ -3039,7 +3043,8 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_interpolated_input:
    case nir_intrinsic_load_per_primitive_input:
    case nir_intrinsic_load_input:
-      setup_input(ctx, intr);
+      if (!setup_flat_input_from_last_vertex(ctx, intr, dst))
+         setup_input(ctx, intr);
       break;
    case nir_intrinsic_load_input_vertex:
    case nir_intrinsic_load_per_vertex_input:
@@ -5484,20 +5489,16 @@ mesh_input_loc(const struct ir3_shader_variant *so, unsigned i)
  * same inloc.
  */
 static void
-setup_per_vertex_input(struct ir3_context *ctx, nir_intrinsic_instr *intr,
-                       struct ir3_instruction **dst)
+emit_per_vertex_input(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+                      unsigned vertex, unsigned n, unsigned offset,
+                      struct ir3_instruction **dst)
 {
    struct ir3_shader_variant *so = ctx->so;
 
-   compile_assert(ctx, nir_src_is_const(intr->src[0]));
-   compile_assert(ctx, nir_src_is_const(intr->src[1]));
-
    unsigned verts = so->key.bary_verts_per_prim ? so->key.bary_verts_per_prim : 3;
-   unsigned vertex = MIN2(nir_src_as_uint(intr->src[0]), verts - 1);
+   vertex = MIN2(vertex, verts - 1);
    unsigned frac = nir_intrinsic_component(intr);
-   unsigned offset = nir_src_as_uint(intr->src[1]);
    unsigned ncomp = nir_intrinsic_dest_components(intr);
-   unsigned n = nir_intrinsic_base(intr) + offset;
    unsigned slot = nir_intrinsic_io_semantics(intr).location + offset;
    unsigned compmask = BITFIELD_MASK(ncomp + frac);
 
@@ -5528,9 +5529,73 @@ setup_per_vertex_input(struct ir3_context *ctx, nir_intrinsic_instr *intr,
       }
 
       /* mediump inputs were lowered to 16 bits, the varyings are 32 bits. */
-      if (intr->def.bit_size == 16)
-         dst[i] = ir3_COV(&ctx->build, dst[i], TYPE_F32, TYPE_F16);
+      if (intr->def.bit_size == 16) {
+         bool is_int = nir_intrinsic_has_dest_type(intr) &&
+            nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr)) !=
+               nir_type_float;
+         dst[i] = is_int ? ir3_COV(&ctx->build, dst[i], TYPE_U32, TYPE_U16)
+                         : ir3_COV(&ctx->build, dst[i], TYPE_F32, TYPE_F16);
+      }
    }
+}
+
+static void
+setup_per_vertex_input(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+                       struct ir3_instruction **dst)
+{
+   compile_assert(ctx, nir_src_is_const(intr->src[0]));
+   compile_assert(ctx, nir_src_is_const(intr->src[1]));
+
+   unsigned offset = nir_src_as_uint(intr->src[1]);
+   emit_per_vertex_input(ctx, intr, nir_src_as_uint(intr->src[0]),
+                         nir_intrinsic_base(intr) + offset, offset, dst);
+}
+
+static bool
+reads_per_vertex_inputs(nir_shader *s)
+{
+   nir_foreach_function_impl (impl, s) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_load_per_vertex_input ||
+                op == nir_intrinsic_load_input_vertex)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* With the provoking vertex last, VPC runs in D3D vertex ordering for a
+ * shader that reads per-vertex inputs, so its flat inputs are read from the
+ * last vertex of the primitive.
+ */
+static bool
+setup_flat_input_from_last_vertex(struct ir3_context *ctx,
+                                  nir_intrinsic_instr *intr,
+                                  struct ir3_instruction **dst)
+{
+   if (!ctx->so->flat_from_last_vertex ||
+       intr->intrinsic != nir_intrinsic_load_input)
+      return false;
+
+   unsigned slot = nir_intrinsic_io_semantics(intr).location;
+   if (slot == VARYING_SLOT_PRIMITIVE_ID || slot == VARYING_SLOT_LAYER ||
+       slot == VARYING_SLOT_VIEWPORT ||
+       slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE)
+      return false;
+
+   compile_assert(ctx, nir_src_is_const(intr->src[0]));
+
+   unsigned verts = ctx->so->key.bary_verts_per_prim ?
+      ctx->so->key.bary_verts_per_prim : 3;
+   unsigned offset = nir_src_as_uint(intr->src[0]);
+   emit_per_vertex_input(ctx, intr, verts - 1, input_loc(ctx, intr) + offset,
+                         offset, dst);
+   return true;
 }
 
 /* On a6xx+ the varying inlocs are not packed, every input owns the 4
@@ -5968,6 +6033,9 @@ emit_instructions(struct ir3_context *ctx)
     * tgsi_to_nir)
     */
    if (ctx->so->type == MESA_SHADER_FRAGMENT) {
+      ctx->so->flat_from_last_vertex = ctx->compiler->gen >= 8 &&
+         ctx->so->key.provoking_vtx_last && reads_per_vertex_inputs(ctx->s);
+
       ctx->ij[IJ_PERSP_PIXEL] = create_input(ctx, 0x3);
 
       /* a5xx only iterates per sample when a SampleID input is present. */

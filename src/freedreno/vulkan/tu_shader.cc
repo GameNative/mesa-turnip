@@ -4348,8 +4348,12 @@ tu_compile_shaders(struct tu_device *device,
                             &stage_ir3_key);
       }
       if (stage == MESA_SHADER_FRAGMENT &&
-          device->physical_device->info->chip >= 8)
-         stage_ir3_key.bary_verts_per_prim = mesh_verts_per_prim;
+          device->physical_device->info->chip >= 8) {
+         stage_ir3_key.bary_verts_per_prim = mesh_verts_per_prim ?
+            mesh_verts_per_prim : keys[MESA_SHADER_FRAGMENT].verts_per_prim;
+         stage_ir3_key.provoking_vtx_last =
+            keys[MESA_SHADER_FRAGMENT].provoking_vtx_last;
+      }
 
       result = tu_shader_create(device,
                                 &shaders[stage], nir[stage], &keys[stage],
