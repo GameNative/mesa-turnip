@@ -45,7 +45,9 @@ tu_resolve_sysmem(struct tu_cmd_buffer *cmd,
                   uint32_t layers,
                   bool per_layer_rect,
                   const VkRect2D *rect,
-                  bool apply_transfer_function);
+                  bool apply_transfer_function,
+                  VkResolveModeFlagBits depth_mode = VK_RESOLVE_MODE_NONE,
+                  VkResolveModeFlagBits stencil_mode = VK_RESOLVE_MODE_NONE);
 
 struct tu_resolve_group {
    uint32_t color_buffer_id;
@@ -102,7 +104,9 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
                          uint32_t layers,
                          uint32_t layer_mask,
                          bool per_layer_render_area,
-                         bool cond_exec_allowed);
+                         bool cond_exec_allowed,
+                         VkResolveModeFlagBits depth_mode = VK_RESOLVE_MODE_NONE,
+                         VkResolveModeFlagBits stencil_mode = VK_RESOLVE_MODE_NONE);
 
 template <chip CHIP>
 void

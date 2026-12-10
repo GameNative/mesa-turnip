@@ -55,6 +55,10 @@ struct tu_subpass
    uint32_t unresolve_count;
    bool resolve_depth_stencil;
 
+   /* Resolve modes of the depth/stencil resolve attachment. */
+   VkResolveModeFlagBits depth_resolve_mode;
+   VkResolveModeFlagBits stencil_resolve_mode;
+
    bool legacy_dithering_enabled;
 
    bool feedback_loop_color;

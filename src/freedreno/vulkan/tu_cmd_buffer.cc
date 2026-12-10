@@ -1983,7 +1983,9 @@ tu6_emit_sysmem_resolve(struct tu_cmd_buffer *cmd,
                         struct tu_cs *cs,
                         uint32_t layer_mask,
                         uint32_t a,
-                        uint32_t gmem_a)
+                        uint32_t gmem_a,
+                        VkResolveModeFlagBits depth_mode,
+                        VkResolveModeFlagBits stencil_mode)
 {
    const struct tu_framebuffer *fb = cmd->state.framebuffer;
    const struct tu_image_view *dst = cmd->state.attachments[a];
@@ -1991,7 +1993,19 @@ tu6_emit_sysmem_resolve(struct tu_cmd_buffer *cmd,
    const bool apply_transfer_function = cmd->state.pass->attachments[a].resolve_apply_transfer_function;
 
    tu_resolve_sysmem<CHIP>(cmd, cs, src, dst, layer_mask, fb->layers, cmd->state.per_layer_render_area,
-                           cmd->state.render_areas, apply_transfer_function);
+                           cmd->state.render_areas, apply_transfer_function, depth_mode, stencil_mode);
+}
+
+/* Resolve modes apply to the depth/stencil resolve attachment only. */
+static void
+tu_subpass_resolve_modes(const struct tu_render_pass *pass,
+                         const struct tu_subpass *subpass, uint32_t a,
+                         VkResolveModeFlagBits *depth_mode,
+                         VkResolveModeFlagBits *stencil_mode)
+{
+   bool ds = vk_format_is_depth_or_stencil(pass->attachments[a].format);
+   *depth_mode = ds ? subpass->depth_resolve_mode : VK_RESOLVE_MODE_NONE;
+   *stencil_mode = ds ? subpass->stencil_resolve_mode : VK_RESOLVE_MODE_NONE;
 }
 
 template <chip CHIP>
@@ -2038,7 +2052,10 @@ tu6_emit_sysmem_resolves(struct tu_cmd_buffer *cmd,
 
          uint32_t gmem_a = tu_subpass_get_attachment_to_resolve(subpass, i);
 
-         tu6_emit_sysmem_resolve<CHIP>(cmd, cs, subpass->multiview_mask, a, gmem_a);
+         VkResolveModeFlagBits depth_mode, stencil_mode;
+         tu_subpass_resolve_modes(cmd->state.pass, subpass, a, &depth_mode, &stencil_mode);
+         tu6_emit_sysmem_resolve<CHIP>(cmd, cs, subpass->multiview_mask, a, gmem_a,
+                                       depth_mode, stencil_mode);
       }
    }
 }
@@ -2120,9 +2137,12 @@ tu6_emit_gmem_resolves(struct tu_cmd_buffer *cmd,
 
          uint32_t gmem_a = tu_subpass_get_attachment_to_resolve(subpass, i);
 
+         VkResolveModeFlagBits depth_mode, stencil_mode;
+         tu_subpass_resolve_modes(pass, subpass, a, &depth_mode, &stencil_mode);
          tu_store_gmem_attachment<CHIP>(cmd, cs, resolve_group, a, gmem_a,
                                         fb->layers, subpass->multiview_mask,
-                                        per_layer_render_area, false);
+                                        per_layer_render_area, false,
+                                        depth_mode, stencil_mode);
 
          if (pass->attachments[a].gmem) {
             /* check if the resolved attachment is needed by later subpasses,

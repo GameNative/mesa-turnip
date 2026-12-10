@@ -1338,6 +1338,8 @@ tu_CreateRenderPass2(VkDevice _device,
          uint32_t a = ds_resolve->pDepthStencilResolveAttachment->attachment;
          uint32_t src_a = desc->pDepthStencilAttachment->attachment;
          subpass->resolve_attachments[subpass->resolve_count - 1].attachment = a;
+         subpass->depth_resolve_mode = ds_resolve->depthResolveMode;
+         subpass->stencil_resolve_mode = ds_resolve->stencilResolveMode;
 
          tu_subpass_resolve_attachment(pass, i, a, src_a);
       }
@@ -1773,6 +1775,12 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
                   subpass->resolve_attachments[i].attachment = a++;
                   att->will_be_resolved = true;
                   subpass->resolve_depth_stencil = true;
+                  subpass->depth_resolve_mode =
+                     (info->pDepthAttachment && info->pDepthAttachment->imageView) ?
+                        info->pDepthAttachment->resolveMode : VK_RESOLVE_MODE_NONE;
+                  subpass->stencil_resolve_mode =
+                     (info->pStencilAttachment && info->pStencilAttachment->imageView) ?
+                        info->pStencilAttachment->resolveMode : VK_RESOLVE_MODE_NONE;
                   resolve_att->resolve_views = info->viewMask;
                   resolve_att->used_views = 0;
                   if (pass->subpass_count > 1) {
