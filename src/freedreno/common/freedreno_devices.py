@@ -1446,6 +1446,8 @@ a8xx_base = GPUProps(
         multi_subpass_msaa_no_input_requires_sysmem = True,
         msaa_input_d32s8_requires_gmem = True,
         msaa_8x_requires_sysmem = True,
+
+        fdm_requires_full_density = True,
     )
 
 # For a8xx, the chicken bit and most other non-ctx reg

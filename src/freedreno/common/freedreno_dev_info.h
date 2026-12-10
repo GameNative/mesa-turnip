@@ -640,6 +640,11 @@ struct fd_dev_info {
        * draws are emitted as CP_DRAW_INDIRECT_MULTI so the CP supplies them.
        */
       bool has_hw_vs_draw_params;
+
+      /* Render every tile at full density and ignore the contents of the
+       * fragment density map.
+       */
+      bool fdm_requires_full_density;
    } props;
 
 #define FD_QUIRK(info, name) (info)->quirks.name
