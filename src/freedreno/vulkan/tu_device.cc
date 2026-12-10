@@ -1003,7 +1003,8 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* VK_EXT_mesh_shader */
    features->meshShader = pdevice->mesh_shader_mode != TU_MESH_SHADER_NONE;
    features->taskShader = pdevice->mesh_shader_mode != TU_MESH_SHADER_NONE;
-   features->multiviewMeshShader = false;
+   features->multiviewMeshShader =
+      pdevice->mesh_shader_mode == TU_MESH_SHADER_NATIVE;
    features->primitiveFragmentShadingRateMeshShader =
       pdevice->mesh_shader_mode == TU_MESH_SHADER_NATIVE &&
       pdevice->info->props.has_primitive_shading_rate;

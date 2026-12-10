@@ -781,12 +781,16 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
       return true;
 
    case nir_intrinsic_load_draw_id:
+   case nir_intrinsic_load_view_index:
       if (b->shader->info.stage == MESA_SHADER_MESH || b->shader->info.stage == MESA_SHADER_TASK) {
+         unsigned offset = instr->intrinsic == nir_intrinsic_load_view_index ?
+            (TU_MESH_TASK_VIEW_INDEX - TU_MESH_TASK_DRAW_ID) / 4 : 0;
          nir_def *load =
             nir_load_const_ir3(b, 1, 32,
                                nir_imm_int(b, 0),
                                .base =
-                                 const_allocs->consts[IR3_CONST_ALLOC_MESH_DRIVER_PARAMS].offset_vec4 * 4);
+                                 const_allocs->consts[IR3_CONST_ALLOC_MESH_DRIVER_PARAMS].offset_vec4 * 4 +
+                                 offset);
 
          nir_def_replace(&instr->def, load);
          return true;
@@ -1608,7 +1612,7 @@ lower_mesh_driver_params(nir_shader *shader, const struct ir3_const_allocations 
    nir_copy_push_const_to_uniform_ir3(
       b, nir_imm_int(b, offset_vec4),
       .base = TU_MESH_TASK_DRAW_ID / 4,
-      .range = 1);
+      .range = (TU_MESH_TASK_VIEW_INDEX - TU_MESH_TASK_DRAW_ID) / 4 + 1);
 
    nir_foreach_function_impl(impl, shader) {
       nir_progress(true, impl, nir_metadata_none);
@@ -1656,7 +1660,8 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
 
    if (shader->info.stage == MESA_SHADER_MESH ||
        shader->info.stage == MESA_SHADER_TASK) {
-      if (BITSET_TEST(shader->info.system_values_read, SYSTEM_VALUE_DRAW_ID)) {
+      if (BITSET_TEST(shader->info.system_values_read, SYSTEM_VALUE_DRAW_ID) ||
+          BITSET_TEST(shader->info.system_values_read, SYSTEM_VALUE_VIEW_INDEX)) {
          ir3_const_alloc(const_allocs, IR3_CONST_ALLOC_MESH_DRIVER_PARAMS, 1, 1);
          lower_mesh_driver_params(shader, const_allocs);
          progress = true;

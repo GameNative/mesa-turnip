@@ -2229,6 +2229,16 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
          }
       }
 
+      if (builder->device->physical_device->mesh_shader_mode ==
+          TU_MESH_SHADER_NATIVE) {
+         for (int i = MESA_SHADER_TASK; i <= MESA_SHADER_MESH; i++) {
+            if (nir[i] || stage_infos[i]) {
+               keys[i].multiview_mask =
+                  builder->graphics_state.mv->view_mask;
+            }
+         }
+      }
+
       mesa_shader_stage last_pre_rast_stage = MESA_SHADER_MESH;
       for (int i = MESA_SHADER_GEOMETRY; i >= MESA_SHADER_VERTEX; i--) {
          if (nir[i]) {

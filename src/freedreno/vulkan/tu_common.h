@@ -207,6 +207,10 @@ struct tu_rect2d_float {
 
 /* Offsets for push constants passed via driver params */
 #define TU_MESH_TASK_DRAW_ID MAX_PUSH_CONSTANTS_SIZE
+/* With multiview, mesh draws are issued once per view and the view index is
+ * passed in the shared constant after the draw id.
+ */
+#define TU_MESH_TASK_VIEW_INDEX (TU_MESH_TASK_DRAW_ID + 4)
 
 #define TU_GENX(FUNC_NAME) FD_GENX(FUNC_NAME)
 

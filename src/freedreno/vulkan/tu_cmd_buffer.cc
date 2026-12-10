@@ -10060,6 +10060,45 @@ tu_emit_mesh_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    tu_cs_emit(cs, layout->mesh_count_size);
 }
 
+/* With multiview the hardware does not replicate mesh output to every view,
+ * so each draw is dispatched once per view with only that view enabled.
+ */
+template <chip CHIP>
+static void
+tu_aqe_emit_view_state(struct tu_cs *cs, bool multiview, uint32_t view,
+                       uint32_t draw_id)
+{
+   tu_cs_emit_regs(cs, SP_SHARED_CONSTANT_GFX_REG(CHIP, TU_MESH_TASK_DRAW_ID / 4, draw_id));
+
+   if (multiview) {
+      tu_cs_emit_regs(cs, SP_SHARED_CONSTANT_GFX_REG(CHIP, TU_MESH_TASK_VIEW_INDEX / 4, view));
+      tu_cs_emit_regs(cs, PC_STEREO_RENDERING_VIEWMASK(CHIP, 1u << view));
+      tu_cs_emit_regs(cs, VPC_STEREO_RENDERING_VIEWMASK(CHIP, 1u << view));
+   }
+}
+
+/* Size of tu_aqe_emit_view_state() in dwords. */
+static unsigned
+tu_aqe_view_state_dwords(bool multiview)
+{
+   return multiview ? 8 : 2;
+}
+
+template <chip CHIP>
+static void
+tu_aqe_draw_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   uint32_t view_mask = cmd->state.vk_mv.view_mask;
+
+   /* Restore the view mask of the bound program for the next draw. */
+   if (view_mask) {
+      tu_cs_emit_regs(cs, PC_STEREO_RENDERING_VIEWMASK(CHIP, view_mask));
+      tu_cs_emit_regs(cs, VPC_STEREO_RENDERING_VIEWMASK(CHIP, view_mask));
+   }
+
+   trace_end_draw(&cmd->rp_trace, cs);
+}
+
 template <chip CHIP>
 static void
 tu_aqe_draw_mesh_tasks(
@@ -10070,17 +10109,22 @@ tu_aqe_draw_mesh_tasks(
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    struct tu_cs *cs = &cmd->draw_cs;
+   uint32_t view_mask = cmd->state.vk_mv.view_mask;
 
    tu6_draw_common<CHIP>(cmd, cs, false, 0);
 
-   tu_cs_emit_regs(cs, SP_SHARED_CONSTANT_GFX_REG(CHIP, TU_MESH_TASK_DRAW_ID / 4, 0));
+   u_foreach_bit (view, MAX2(view_mask, 1)) {
+      tu_aqe_emit_view_state<CHIP>(cs, view_mask, view, 0);
 
-   tu_cs_emit_pkt7(cs, CP_AQE_COMMAND, 31);
-   tu_cs_emit(cs, CP_AQE_COMMAND_0_OPCODE(AQE_DISPATCH_MESH));
-   tu_cs_emit(cs, groupCountX);
-   tu_cs_emit(cs, groupCountY);
-   tu_cs_emit(cs, groupCountZ);
-   tu_emit_mesh_common(cmd, cs);
+      tu_cs_emit_pkt7(cs, CP_AQE_COMMAND, 31);
+      tu_cs_emit(cs, CP_AQE_COMMAND_0_OPCODE(AQE_DISPATCH_MESH));
+      tu_cs_emit(cs, groupCountX);
+      tu_cs_emit(cs, groupCountY);
+      tu_cs_emit(cs, groupCountZ);
+      tu_emit_mesh_common(cmd, cs);
+   }
+
+   tu_aqe_draw_end<CHIP>(cmd, cs);
 }
 
 template <chip CHIP>
@@ -10095,19 +10139,24 @@ tu_aqe_draw_mesh_tasks_indirect(
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tu_buffer, buf, buffer);
    struct tu_cs *cs = &cmd->draw_cs;
+   uint32_t view_mask = cmd->state.vk_mv.view_mask;
 
    tu6_draw_common<CHIP>(cmd, cs, false, 0);
 
    uint64_t iova = buf->vk.device_address + offset;
 
    for (uint32_t i = 0; i < drawCount; i++, iova += stride) {
-      tu_cs_emit_regs(cs, SP_SHARED_CONSTANT_GFX_REG(CHIP, TU_MESH_TASK_DRAW_ID / 4, i));
+      u_foreach_bit (view, MAX2(view_mask, 1)) {
+         tu_aqe_emit_view_state<CHIP>(cs, view_mask, view, i);
 
-      tu_cs_emit_pkt7(cs, CP_AQE_COMMAND, 30);
-      tu_cs_emit(cs, CP_AQE_COMMAND_0_OPCODE(AQE_DISPATCH_MESH_INDIRECT));
-      tu_cs_emit_qw(cs, iova);
-      tu_emit_mesh_common(cmd, cs);
+         tu_cs_emit_pkt7(cs, CP_AQE_COMMAND, 30);
+         tu_cs_emit(cs, CP_AQE_COMMAND_0_OPCODE(AQE_DISPATCH_MESH_INDIRECT));
+         tu_cs_emit_qw(cs, iova);
+         tu_emit_mesh_common(cmd, cs);
+      }
    }
+
+   tu_aqe_draw_end<CHIP>(cmd, cs);
 }
 
 template <chip CHIP>
@@ -10125,6 +10174,9 @@ tu_aqe_draw_mesh_tasks_indirect_count(
    VK_FROM_HANDLE(tu_buffer, buf, buffer);
    VK_FROM_HANDLE(tu_buffer, count_buf, countBuffer);
    struct tu_cs *cs = &cmd->draw_cs;
+   uint32_t view_mask = cmd->state.vk_mv.view_mask;
+   unsigned views = util_bitcount(MAX2(view_mask, 1));
+   unsigned draw_dwords = views * (tu_aqe_view_state_dwords(view_mask) + 31);
 
    tu6_draw_common<CHIP>(cmd, cs, false, 0);
 
@@ -10132,7 +10184,7 @@ tu_aqe_draw_mesh_tasks_indirect_count(
    uint64_t count_iova = count_buf->vk.device_address + countBufferOffset;
 
    for (uint32_t i = 0; i < maxDrawCount; i++, iova += stride) {
-      tu_cs_reserve_space(cs, 7 + 1 + 2 + 31);
+      tu_cs_reserve_space(cs, 7 + 1 + draw_dwords);
 
       tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
       tu_cs_emit_qw(cs, global_iova(cmd, always_one));
@@ -10141,18 +10193,21 @@ tu_aqe_draw_mesh_tasks_indirect_count(
       tu_cs_emit(cs, 1); /* dword count */
 
       /* if (i - *count_iova < (1u << 31)) { ... } */
-      tu_cs_emit_pkt7(cs, CP_NOP, 2 + 31);
-      
+      tu_cs_emit_pkt7(cs, CP_NOP, draw_dwords);
+
       /* } else { ... */
-      tu_cs_emit_regs(cs, SP_SHARED_CONSTANT_GFX_REG(CHIP, TU_MESH_TASK_DRAW_ID / 4, i));
+      u_foreach_bit (view, MAX2(view_mask, 1)) {
+         tu_aqe_emit_view_state<CHIP>(cs, view_mask, view, i);
 
-      tu_cs_emit_pkt7(cs, CP_AQE_COMMAND, 30);
-      tu_cs_emit(cs, CP_AQE_COMMAND_0_OPCODE(AQE_DISPATCH_MESH_INDIRECT));
-      tu_cs_emit_qw(cs, iova);
-      tu_emit_mesh_common(cmd, cs);
+         tu_cs_emit_pkt7(cs, CP_AQE_COMMAND, 30);
+         tu_cs_emit(cs, CP_AQE_COMMAND_0_OPCODE(AQE_DISPATCH_MESH_INDIRECT));
+         tu_cs_emit_qw(cs, iova);
+         tu_emit_mesh_common(cmd, cs);
+      }
    }
-}
 
+   tu_aqe_draw_end<CHIP>(cmd, cs);
+}
 
 /* Devices without HW multiview emulate it by replaying every draw once per
  * view, with the view index handed to the VS through a driver param which the
