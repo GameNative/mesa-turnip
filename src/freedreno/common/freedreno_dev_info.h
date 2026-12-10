@@ -623,6 +623,11 @@ struct fd_dev_info {
        * not add 0.5 to them.
        */
       bool has_array_index_rounding;
+
+      /* 64-bit umax image atomics are supported natively; all other 64-bit
+       * atomics are still lowered to a compare-and-swap loop.
+       */
+      bool has_native_64b_image_umax;
    } props;
 
 #define FD_QUIRK(info, name) (info)->quirks.name

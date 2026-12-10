@@ -1270,6 +1270,18 @@ atomic_supported(const nir_instr * instr, const void * data)
    return nir_instr_as_intrinsic(instr)->def.bit_size != 64;
 }
 
+static bool
+atomic_supported_64b_image_umax(const nir_instr *instr, const void *data)
+{
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+   if (intr->def.bit_size != 64)
+      return true;
+
+   return intr->intrinsic == nir_intrinsic_bindless_image_atomic &&
+          nir_intrinsic_atomic_op(intr) == nir_atomic_op_umax;
+}
+
 /**
  * Like glsl_get_natural_size_align_bytes, but for ir3 RA, where all <32-bit
  * components are stored in half regs.
@@ -1638,7 +1650,10 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
                    &limit_pressure);
 
    /* Lower scratch writemasks */
-   progress |= OPT(s, nir_lower_atomics, atomic_supported);
+   progress |= OPT(s, nir_lower_atomics,
+                   so->compiler->info->props.has_native_64b_image_umax
+                      ? atomic_supported_64b_image_umax
+                      : atomic_supported);
 
    if (OPT(s, nir_lower_locals_to_regs, 1)) {
       progress = true;
