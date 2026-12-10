@@ -472,6 +472,12 @@ struct ir3_shader_key {
           * given by the mesh_inlocs fields below.
           */
          unsigned mesh_inlocs : 1;
+
+         /* Vertices per primitive (1 to 3) of the primitives the fragment
+          * shader is rasterized from, or 0 if not known when compiling.  Used
+          * for the barycentric coordinate and per-vertex inputs (a8xx+).
+          */
+         unsigned bary_verts_per_prim : 2;
       };
       uint32_t global;
    };
@@ -489,6 +495,10 @@ struct ir3_shader_key {
       /* CLIP_DIST0, CLIP_DIST1, CULL_DIST0, CULL_DIST1 */
       uint8_t clip_cull[4];
       uint8_t primitive_id;
+      /* Location of the barycentric coordinate plus one, a free 4-aligned
+       * location after everything the mesh shader writes.
+       */
+      uint8_t bary_coord;
    } mesh;
 
    /* bitmask of ms shifts (a3xx) */
@@ -572,6 +582,9 @@ ir3_shader_key_changes_fs(struct ir3_shader_key *key,
    if (last_key->mesh_inlocs != key->mesh_inlocs ||
        (key->mesh_inlocs &&
         memcmp(&last_key->mesh, &key->mesh, sizeof(key->mesh))))
+      return true;
+
+   if (last_key->bary_verts_per_prim != key->bary_verts_per_prim)
       return true;
 
    return false;

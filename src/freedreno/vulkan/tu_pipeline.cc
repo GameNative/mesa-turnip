@@ -814,7 +814,8 @@ tu6_emit_vpc_varying_modes(struct tu_cs *cs,
       for (int i = -1;
            (i = ir3_next_varying(fs, i)) < static_cast<int>(fs->inputs_count);) {
          unsigned comps = util_bitcount(fs->inputs[i].compmask);
-         if (comps > 3)
+         /* Per-primitive varyings of a mesh shader are packed. */
+         if (comps > 3 || fs->inputs[i].per_prim)
             continue;
 
          for (unsigned c = comps; c < 4; c++) {
@@ -1742,9 +1743,9 @@ tu8_mesh_pa(const struct tu_mesh_layout *l, const struct ir3_shader_variant *fs)
 }
 
 static uint32_t
-tu8_mesh_pc_vs_cntl(const struct tu_mesh_layout *l)
+tu8_mesh_pc_vs_cntl(const struct tu_mesh_layout *l, unsigned min_stride)
 {
-   return (l->vtx_stride >> 2) |
+   return MAX2(l->vtx_stride >> 2, min_stride) |
           COND(tu8_mesh_vtx_valid(l, VARYING_SLOT_PSIZ), 1u << 8) |
           ((l->writes_layer & 1) ? (1u << 9) : (uint32_t) l->layer_from_view << 9) |
           ((uint32_t) l->writes_viewport << 10) |
@@ -1815,7 +1816,7 @@ tu8_emit_mesh_vs_outputs(struct tu_cs *cs, const struct tu_mesh_layout *l,
    }
 
    uint32_t clip_cull = l->clip_mask | l->cull_mask;
-   crb.add(PC_VS_CNTL(A8XX, .dword = tu8_mesh_pc_vs_cntl(l)));
+   crb.add(PC_VS_CNTL(A8XX, .dword = tu8_mesh_pc_vs_cntl(l, 0)));
    crb.add(VPC_VS_CNTL(A8XX, .dword = (l->vtx_stride >> 2) |
                                       (tu8_mesh_vtx_loc(l, VARYING_SLOT_POS) << 8) |
                                       (tu8_mesh_vtx_loc(l, VARYING_SLOT_PSIZ) << 16)));
@@ -2030,8 +2031,12 @@ tu8_emit_mesh_vpc(struct tu_cs *cs, const struct tu_mesh_layout *l,
 
    tu_crb crb = cs->crb(0);
 
+   /* Keep the locations tu6_emit_vpc() reserved for the barycentric
+    * coordinate.
+    */
+   unsigned bary_stride = fs->bary_coord ? fs->bary_coord_inloc + 4 : 0;
    if ((l->layer_from_view & 1) || l->writes_shading_rate == 1)
-      crb.add(PC_VS_CNTL(A8XX, .dword = tu8_mesh_pc_vs_cntl(l)));
+      crb.add(PC_VS_CNTL(A8XX, .dword = tu8_mesh_pc_vs_cntl(l, bary_stride)));
 
    if (l->layer_from_view & 1) {
       crb.add(VPC_VS_SIV_CNTL(A8XX, .dword =
@@ -2045,7 +2050,8 @@ tu8_emit_mesh_vpc(struct tu_cs *cs, const struct tu_mesh_layout *l,
    crb.add(SP_LB_PARAM_LIMIT(A8XX, .dword = 0xf));
    crb.add(RB_LB_PARAM_LIMIT(A8XX, .dword = 0xf));
    crb.add(A6XX_SP_PS_PVT_MEM_SIZE(.dword = 0x80000000));
-   crb.add(SP_PS_HYSTERESIS(A8XX, .dword = 0x2100));
+   crb.add(SP_PS_HYSTERESIS(A8XX, .dword = 0x2100 |
+      COND(fs->per_vertex_inputs, A8XX_SP_PS_HYSTERESIS_PER_VERTEX)));
 
    unsigned total = pa->count ? pa->first + pa->count : 0;
    total = MAX2(total, fs_vpc->total_in);
@@ -2061,6 +2067,7 @@ tu8_emit_mesh_vpc(struct tu_cs *cs, const struct tu_mesh_layout *l,
    crb.add(PC_PS_CNTL(A8XX, .dword = 0));
    crb.add(VPC_PS_CNTL(A8XX, .dword =
       (ir3_find_input_loc(fs_vpc, VARYING_SLOT_VIEW_INDEX) << 24) |
+      COND(fs->bary_coord, A8XX_VPC_PS_CNTL_BARYCOORD) |
       ((uint32_t) (total != 0) << 16) | 0xff00 | total));
    crb.add(SP_PS_CNTL_1(A8XX,
       .sysval_regs_count = tu_fs_sysval_regs(fs),

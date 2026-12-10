@@ -1100,4 +1100,14 @@ tu_mesh_aqe_fs_key(const struct tu_mesh_layout *l, struct ir3_shader_key *key)
       key->mesh.primitive_id =
          prim_start + l->prim_off[VARYING_SLOT_PRIMITIVE_ID] / 4 + 1;
    }
+
+   /* The barycentric coordinate goes after the vertex registers, the
+    * gl_Layer/gl_ViewportIndex register that follows them and the
+    * per-primitive varyings.
+    */
+   unsigned bary_coord = 4 * (l->num_vtx_regs + 1);
+   if (l->num_prim_attrs)
+      bary_coord = MAX2(bary_coord, align(prim_start + l->prim_stride / 4, 4));
+   if (bary_coord + 4 <= 0x80)
+      key->mesh.bary_coord = bary_coord + 1;
 }

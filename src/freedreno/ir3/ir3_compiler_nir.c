@@ -183,6 +183,32 @@ static void
 create_frag_bary_coord(struct ir3_context *ctx, struct ir3_instruction *ij,
                        struct ir3_instruction **dst)
 {
+   struct ir3_builder *build = &ctx->build;
+
+   /* With points and lines known when compiling, the coordinate is computed
+    * from the ij instead.
+    */
+   switch (ctx->so->key.bary_verts_per_prim) {
+   case 1:
+      dst[0] = create_immed_typed(build, fui(1.0f), TYPE_F32);
+      dst[1] = create_immed_typed(build, fui(0.0f), TYPE_F32);
+      dst[2] = create_immed_typed(build, fui(0.0f), TYPE_F32);
+      return;
+   case 2: {
+      struct ir3_instruction *ij_comps[2];
+      ir3_split_dest(build, ij_comps, ij, 0, 2);
+      struct ir3_instruction *s =
+         ir3_ADD_F(build, ij_comps[0], 0, ij_comps[1], 0);
+      dst[0] = ir3_ADD_F(build, create_immed_typed(build, fui(1.0f), TYPE_F32),
+                         0, s, IR3_REG_FNEG);
+      dst[1] = s;
+      dst[2] = create_immed_typed(build, fui(0.0f), TYPE_F32);
+      return;
+   }
+   default:
+      break;
+   }
+
    struct ir3_instruction_rpt instr =
       create_frag_input(ctx, ij, IR3_BARY_COORD_INLOC, 3);
 
@@ -5466,7 +5492,8 @@ setup_per_vertex_input(struct ir3_context *ctx, nir_intrinsic_instr *intr,
    compile_assert(ctx, nir_src_is_const(intr->src[0]));
    compile_assert(ctx, nir_src_is_const(intr->src[1]));
 
-   unsigned vertex = MIN2(nir_src_as_uint(intr->src[0]), 2);
+   unsigned verts = so->key.bary_verts_per_prim ? so->key.bary_verts_per_prim : 3;
+   unsigned vertex = MIN2(nir_src_as_uint(intr->src[0]), verts - 1);
    unsigned frac = nir_intrinsic_component(intr);
    unsigned offset = nir_src_as_uint(intr->src[1]);
    unsigned ncomp = nir_intrinsic_dest_components(intr);
@@ -5566,9 +5593,19 @@ fixup_bary_coord_inlocs(struct ir3_context *ctx)
    struct ir3_shader_variant *so = ctx->so;
    unsigned base = 0;
 
-   for (unsigned i = 0; i < so->inputs_count; i++) {
-      if (so->inputs[i].bary && so->inputs[i].compmask)
-         base = MAX2(base, so->inputs[i].inloc + 4);
+   if (so->key.mesh_inlocs && so->key.mesh.bary_coord) {
+      /* The mesh shader output layout fixes the input locations, the
+       * coordinate goes to a location it leaves free.
+       */
+      base = so->key.mesh.bary_coord - 1;
+   } else {
+      for (unsigned i = 0; i < so->inputs_count; i++) {
+         if (so->inputs[i].bary && so->inputs[i].compmask) {
+            base = MAX2(base, so->inputs[i].inloc +
+                              util_last_bit(so->inputs[i].compmask));
+         }
+      }
+      base = align(base, 4);
    }
 
    compile_assert(ctx, base + 4 <= IR3_BARY_COORD_INLOC);
@@ -5609,6 +5646,11 @@ pack_inlocs(struct ir3_context *ctx)
             unsigned j = inloc % 4;
 
             compile_assert(ctx, instr->srcs[0]->flags & IR3_REG_IMMED);
+
+            /* Placed by fixup_bary_coord_inlocs(). */
+            if (inloc >= IR3_BARY_COORD_INLOC)
+               continue;
+
             compile_assert(ctx, i < so->inputs_count);
 
             used_components[i] |= 1 << j;
@@ -5704,6 +5746,9 @@ pack_inlocs(struct ir3_context *ctx)
             unsigned inloc = instr->srcs[0]->iim_val;
             unsigned i = inloc / 4;
             unsigned j = inloc % 4;
+
+            if (inloc >= IR3_BARY_COORD_INLOC)
+               continue;
 
             instr->srcs[0]->iim_val = so->inputs[i].inloc + j;
             if (instr->opc == OPC_FLAT_B)
@@ -6693,7 +6738,10 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
       pack_inlocs(ctx);
 
    if (so->type == MESA_SHADER_FRAGMENT && ctx->compiler->gen >= 6) {
-      if (so->per_vertex_inputs)
+      /* With a native mesh shader the per-vertex inputs already come first,
+       * at the vec4 locations pack_inlocs() gave them.
+       */
+      if (so->per_vertex_inputs && !so->key.mesh_inlocs)
          fixup_per_vertex_input_inlocs(ctx);
       if (so->bary_coord)
          fixup_bary_coord_inlocs(ctx);

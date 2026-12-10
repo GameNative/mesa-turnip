@@ -4121,6 +4121,7 @@ tu_compile_shaders(struct tu_device *device,
    bool compute_mesh =
       device->physical_device->mesh_shader_mode == TU_MESH_SHADER_COMPUTE;
    bool native_mesh = false;
+   unsigned mesh_verts_per_prim = 0;
    nir_shader *mesh_nir[2] = {};
    VkResult result = VK_SUCCESS;
    void *mem_ctx = ralloc_context(NULL);
@@ -4174,6 +4175,15 @@ tu_compile_shaders(struct tu_device *device,
       nir_initial_disasm[stage] =
          nir_shader_as_str(nir[stage], nir_initial_disasm_mem_ctx);
       }
+   }
+
+   /* The fragment shader of a mesh pipeline knows its primitive type, which
+    * the compute path loses when it lowers the mesh shader below.
+    */
+   if (nir[MESA_SHADER_MESH] &&
+       nir[MESA_SHADER_MESH]->info.stage == MESA_SHADER_MESH) {
+      mesh_verts_per_prim = mesa_vertices_per_prim(
+         (enum mesa_prim) nir[MESA_SHADER_MESH]->info.mesh.primitive_type);
    }
 
    if (compute_mesh && nir[MESA_SHADER_MESH] &&
@@ -4330,6 +4340,9 @@ tu_compile_shaders(struct tu_device *device,
          tu_mesh_aqe_fs_key(&info[MESA_SHADER_MESH].aqe_layout,
                             &stage_ir3_key);
       }
+      if (stage == MESA_SHADER_FRAGMENT &&
+          device->physical_device->info->chip >= 8)
+         stage_ir3_key.bary_verts_per_prim = mesh_verts_per_prim;
 
       result = tu_shader_create(device,
                                 &shaders[stage], nir[stage], &keys[stage],
