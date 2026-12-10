@@ -1063,7 +1063,18 @@ tu6_emit_vpc(struct tu_cs *cs,
    const uint32_t sp_out_count = DIV_ROUND_UP(out_count, 2);
    const uint32_t sp_vpc_dst_count = DIV_ROUND_UP(out_count, 4);
 
-   tu_crb crb = cs->crb(sp_out_count + sp_vpc_dst_count + 13);
+   /* Registers written besides the output and VPC destination registers,
+    * counting every chip-dependent one (the _V2 copies only exist up to a7xx
+    * and the per-vertex mask only on a8xx, so this is one more than any chip
+    * writes):
+    *  - last stage VPC_xS_CNTL, VPC_xS_CLIP_CULL_CNTL(_V2), GRAS_CL clip/cull: 4
+    *  - PC_VS/HS/DS/GS_CNTL, VPC_MESH_CNTL: 5
+    *  - SP_xS_OUTPUT_CNTL, VPC_xS_SIV_CNTL(_V2), GRAS_SU_xS_SIV_CNTL: 4
+    *  - VPC_PA_CNTL, PC_PA_CNTL: 2
+    *  - VFD_CNTL_6, PC_PS_CNTL, VPC_PS_CNTL: 3
+    *  - VPC_VARYING_PER_VERTEX_MASK: 1
+    */
+   tu_crb crb = cs->crb(sp_out_count + sp_vpc_dst_count + 19);
    uint32_t *regs;
 
    switch (last_shader->type) {
