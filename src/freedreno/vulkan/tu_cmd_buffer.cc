@@ -10437,10 +10437,10 @@ TU_GENX(tu_CmdDrawIndirectByteCountEXT);
 #define TU8_MESH_VIS_SIZE          0x40000
 #define TU8_MESH_PAYLOAD_OFFSET    0x1850000
 #define TU8_MESH_PAYLOAD_SIZE      0x800000
-#define TU8_MESH_COUNT_OFFSET      0x204f000
+#define TU8_MESH_COUNT_OFFSET      0x2050000
 #define TU8_MESH_COUNT_SIZE        0x3000
 /* Two primitive count buffers, used by alternating dispatches. */
-#define TU8_MESH_PRIM_COUNT_OFFSET 0x2052000
+#define TU8_MESH_PRIM_COUNT_OFFSET 0x2053000
 #define TU8_MESH_PRIM_COUNT_SIZE   0x10000
 
 #define TU8_MESH_GMEM_BUDGET       0xf00000
