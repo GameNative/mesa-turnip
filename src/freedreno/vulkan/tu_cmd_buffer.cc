@@ -8796,7 +8796,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
                   MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) ||
       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
                   MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX) ||
-      (cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
+      (cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE) ||
+      (CHIP >= A8XX && (cmd->state.dirty & TU_CMD_DIRTY_FS))) {
       bool primitive_restart_enabled =
          cmd->vk.dynamic_graphics_state.ia.primitive_restart_enable;
 
@@ -8805,13 +8806,27 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
          cmd->vk.dynamic_graphics_state.rs.provoking_vertex ==
          VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
 
+      /* With per-vertex FS inputs or barycentric coordinates, D3D vertex
+       * ordering is enabled. With provoking-vertex-last it is only enabled
+       * for VPC, which then does not get provoking_vtx_last.
+       */
+      const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+      bool fs_per_vertex = CHIP >= A8XX && fs && fs->variant &&
+         (fs->variant->per_vertex_inputs || fs->variant->bary_coord);
+
       uint32_t primitive_cntl_0 =
          PC_CNTL(CHIP, .primitive_restart = primitive_restart,
-                 .provoking_vtx_last = provoking_vtx_last)
+                 .provoking_vtx_last = provoking_vtx_last,
+                 .d3d_vertex_ordering = fs_per_vertex && !provoking_vtx_last)
             .value;
       tu_cs_emit_regs(cs, PC_CNTL(CHIP, .dword = primitive_cntl_0));
       if (CHIP >= A7XX) {
-         tu_cs_emit_regs(cs, VPC_PC_CNTL(CHIP, .dword = primitive_cntl_0));
+         uint32_t vpc_primitive_cntl_0 =
+            fs_per_vertex && provoking_vtx_last
+               ? PC_CNTL(CHIP, .primitive_restart = primitive_restart,
+                         .d3d_vertex_ordering = true).value
+               : primitive_cntl_0;
+         tu_cs_emit_regs(cs, VPC_PC_CNTL(CHIP, .dword = vpc_primitive_cntl_0));
       }
    }
 

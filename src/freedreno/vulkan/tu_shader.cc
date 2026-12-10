@@ -2302,6 +2302,14 @@ tu6_emit_xs(struct tu_crb &crb,
       crb.add(A6XX_SP_PS_PVT_MEM_STACK_OFFSET(.offset = pvtmem->per_sp_size));
       if (CHIP >= A7XX)
          crb.add(SP_PS_VGS_CNTL(A7XX, 0));
+      if (CHIP >= A8XX) {
+         crb.add(SP_PS_HYSTERESIS(CHIP,
+            .dword = 0x100 |
+                     COND(xs->per_vertex_inputs,
+                          A8XX_SP_PS_HYSTERESIS_PER_VERTEX) |
+                     COND(xs->per_vertex_inputs || xs->bary_coord,
+                          A8XX_SP_PS_HYSTERESIS_BARYCOORD)));
+      }
 
       break;
 
@@ -2792,6 +2800,13 @@ tu6_emit_fs_inputs(struct tu_cs *cs, const struct ir3_shader_variant *fs)
       }
    }
 
+   if (CHIP >= A8XX && fs->bary_coord) {
+      for (unsigned j = 0; j < 3; j++) {
+         unsigned comploc = fs->bary_coord_inloc + j;
+         varmask[comploc / 32] |= 1 << (comploc % 32);
+      }
+   }
+
    tu_cs_emit_regs(
       cs, VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(CHIP, 0, .dword = ~varmask[0]),
       VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(CHIP, 1, .dword = ~varmask[1]),
@@ -2809,7 +2824,9 @@ tu6_emit_fs_inputs(struct tu_cs *cs, const struct ir3_shader_variant *fs)
    tu_cs_emit_regs(
       cs,
       VPC_PS_CNTL(CHIP, .numnonposvar = num_nonpos_var, .primidloc = primid_loc,
-                  .varying = fs && fs->total_in, .viewidloc = viewid_loc));
+                  .varying = fs && fs->total_in,
+                  .barycoord = CHIP >= A8XX && fs->bary_coord,
+                  .viewidloc = viewid_loc));
 }
 
 template <chip CHIP>
@@ -3073,6 +3090,24 @@ tu6_emit_fs(struct tu_cs *cs,
 {
    tu_cs_emit_pkt4(cs, REG_A6XX_VFD_CNTL_6, 1);
    tu_cs_emit(cs, COND(fs && fs->reads_primid, A6XX_VFD_CNTL_6_PRIMID4PSEN));
+
+   if (CHIP >= A8XX && fs && (fs->per_vertex_inputs || fs->bary_coord)) {
+      uint32_t per_vertex_mask = 0;
+
+      for (int i = -1;
+           (i = ir3_next_varying(fs, i)) < static_cast<int>(fs->inputs_count);) {
+         if (fs->inputs[i].per_vertex && fs->inputs[i].inloc < 32) {
+            per_vertex_mask |=
+               BITFIELD_MASK(util_bitcount(fs->inputs[i].compmask))
+               << fs->inputs[i].inloc;
+         }
+      }
+
+      if (!per_vertex_mask && fs->bary_coord)
+         per_vertex_mask = 0x7;
+
+      tu_cs_emit_regs(cs, VPC_VARYING_PER_VERTEX_MASK(CHIP, .dword = per_vertex_mask));
+   }
 
    tu_cs_emit_regs(cs, PC_PS_CNTL(CHIP, .primitiveiden = fs && fs->reads_primid));
 

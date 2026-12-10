@@ -740,6 +740,19 @@ tu6_vpc_varying_mode(const struct ir3_shader_variant *fs,
    return util_bitcount(compmask) * 2;
 }
 
+static void
+tu6_set_vpc_varying_mode(uint32_t *interp_modes, uint32_t *ps_repl_modes,
+                         uint32_t *interp_regs, unsigned loc,
+                         enum a6xx_varying_interp_mode mode)
+{
+   unsigned n = loc * 2 / 32;
+   unsigned shift = loc * 2 % 32;
+
+   interp_modes[n] = (interp_modes[n] & ~(3u << shift)) | (mode << shift);
+   ps_repl_modes[n] &= ~(3u << shift);
+   *interp_regs = MAX2(*interp_regs, n + 1);
+}
+
 template <chip CHIP>
 static void
 tu6_emit_vpc_varying_modes(struct tu_cs *cs,
@@ -777,6 +790,28 @@ tu6_emit_vpc_varying_modes(struct tu_cs *cs,
       }
    }
 
+   if (CHIP >= A8XX && fs && fs->bary_coord) {
+      /* The 4th component of the barycentric coordinate locations. */
+      tu6_set_vpc_varying_mode(interp_modes, ps_repl_modes, &interp_regs,
+                               fs->bary_coord_inloc + 3, INTERP_ONE);
+   }
+
+   if (CHIP >= A8XX && fs && fs->per_vertex_inputs) {
+      /* Fill the unused components of each varying with (0, ..., 0, 1). */
+      for (int i = -1;
+           (i = ir3_next_varying(fs, i)) < static_cast<int>(fs->inputs_count);) {
+         unsigned comps = util_bitcount(fs->inputs[i].compmask);
+         if (comps > 3)
+            continue;
+
+         for (unsigned c = comps; c < 4; c++) {
+            tu6_set_vpc_varying_mode(interp_modes, ps_repl_modes,
+                                     &interp_regs, fs->inputs[i].inloc + c,
+                                     c == 3 ? INTERP_ONE : INTERP_ZERO);
+         }
+      }
+   }
+
    if (interp_regs) {
       tu_cs_emit_pkt4(cs, VPC_VARYING_INTERP_MODE_MODE(CHIP, 0).reg, interp_regs);
       tu_cs_emit_array(cs, interp_modes, interp_regs);
@@ -811,6 +846,16 @@ tu6_emit_vpc(struct tu_cs *cs,
    };
    if (fs)
       ir3_link_shaders(&linkage, last_shader, fs, true);
+
+   /* Reserve the varying locations that the hardware fills in for the FS
+    * barycentric coordinate, and keep the per-vertex inputs 4-aligned.
+    */
+   if (CHIP >= A8XX && fs) {
+      if (fs->bary_coord)
+         linkage.max_loc = MAX2(linkage.max_loc, fs->bary_coord_inloc + 4);
+      else if (fs->per_vertex_inputs)
+         linkage.max_loc = align(linkage.max_loc, 4);
+   }
 
    if (last_shader->stream_output.num_outputs)
       ir3_link_stream_out(&linkage, last_shader);
