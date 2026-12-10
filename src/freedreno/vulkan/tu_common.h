@@ -126,18 +126,8 @@
 
 #define A6XX_TEX_SAMP_DWORDS 4
 
-#define A8XX_MESH_SHADER_DWORDS 26
-
-/* The AQE has two contexts for mesh shaders. */
-#define A8XX_MESH_SHADER_CTXTS 2
-
-/* We use a fixed size buffer for mesh shader data in sysmem:
- * - Index buffer (produced by mesh shader)
- * - Primitive count buffer (produced by mesh shader, the # of primitives for each mesh)
- * - Mesh count buffer (produced by task shader)
- * - Task payload data (produced by task shader)
- *
- * However we can dynamically carve it up.
+/* Size of the sysmem buffer of native mesh draws, which holds the index,
+ * visibility, task payload, mesh count and primitive count buffers.
  */
 #define TU_MESH_SYSMEM_BUFFER_SIZE 0x2073000
 
@@ -148,10 +138,6 @@
  * shaders that the AQE writes.
  */
 #define TU_MESH_AQE_CONST_VEC4 9
-
-/* Most task and mesh chunks a single AQE dispatch is given. */
-#define TU_MESH_MAX_TASK_CHUNK_COUNT 256
-#define TU_MESH_MAX_MESH_CHUNK_COUNT 4096
 
 /* We sample the fragment density map on the CPU, so technically the
  * minimum/maximum texel size is arbitrary. However sizes smaller than the
@@ -216,13 +202,6 @@ struct tu_rect2d_float {
    float x_start, y_start;
    float x_end, y_end;
 };
-
-/* Offsets for push constants passed via driver params */
-#define TU_MESH_TASK_DRAW_ID MAX_PUSH_CONSTANTS_SIZE
-/* With multiview, mesh draws are issued once per view and the view index is
- * passed in the shared constant after the draw id.
- */
-#define TU_MESH_TASK_VIEW_INDEX (TU_MESH_TASK_DRAW_ID + 4)
 
 #define TU_GENX(FUNC_NAME) FD_GENX(FUNC_NAME)
 

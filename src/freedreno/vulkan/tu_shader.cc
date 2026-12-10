@@ -339,7 +339,6 @@ lower_load_push_constant(struct tu_device *dev,
  * - dynamic descriptor offsets
  * We reserve these 4 indices for the mesh shader when compiling the task shader.
  */
-#define TU_MAX_MESH_DRIVER_UBOS 4
 
 static void
 lower_vulkan_resource_index(struct tu_device *dev, nir_builder *b,
@@ -780,23 +779,6 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
          const_allocs->consts[IR3_CONST_ALLOC_PUSH_CONSTS].offset_vec4);
       return true;
 
-   case nir_intrinsic_load_draw_id:
-   case nir_intrinsic_load_view_index:
-      if (b->shader->info.stage == MESA_SHADER_MESH || b->shader->info.stage == MESA_SHADER_TASK) {
-         unsigned offset = instr->intrinsic == nir_intrinsic_load_view_index ?
-            (TU_MESH_TASK_VIEW_INDEX - TU_MESH_TASK_DRAW_ID) / 4 : 0;
-         nir_def *load =
-            nir_load_const_ir3(b, 1, 32,
-                               nir_imm_int(b, 0),
-                               .base =
-                                 const_allocs->consts[IR3_CONST_ALLOC_MESH_DRIVER_PARAMS].offset_vec4 * 4 +
-                                 offset);
-
-         nir_def_replace(&instr->def, load);
-         return true;
-      }
-      return false;
-
    case nir_intrinsic_load_vulkan_descriptor:
       lower_load_vulkan_descriptor(b, instr);
       return true;
@@ -877,36 +859,6 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
                              offset - IR3_DP_FS_DYNAMIC);
 
       nir_def_replace(&instr->def, result);
-      return true;
-   }
-
-   case nir_intrinsic_load_per_primitive_location_ir3: {
-      unsigned base = offsetof(struct tu_prim_varying_map, location) +
-         sizeof(uint32_t) * nir_intrinsic_driver_location(instr);
-      nir_def *result =
-         nir_load_ubo(b, 1, 32, nir_imm_int(b, 0 /* UBO */),
-                      nir_iadd_imm(b, nir_ishl_imm(b, instr->src[0].ssa, 2), base),
-                      .access = ACCESS_CAN_SPECULATE,
-                      .align_mul = 4,
-                      .align_offset = 0,
-                      .range_base = base,
-                      .range = nir_intrinsic_range(instr) * sizeof(uint32_t));
-      nir_def_replace(&instr->def, result);
-      b->shader->info.num_ubos = MAX2(b->shader->info.num_ubos, 1);
-      return true;
-   }
-
-   case nir_intrinsic_load_per_primitive_stride_ir3: {
-      nir_def *result =
-         nir_load_ubo(b, 1, 32, nir_imm_int(b, 0 /* UBO */),
-                      nir_imm_int(b, offsetof(struct tu_prim_varying_map, buffer_stride)),
-                      .access = ACCESS_CAN_SPECULATE,
-                      .align_mul = 16,
-                      .align_offset = offsetof(struct tu_prim_varying_map, buffer_stride) % 16,
-                      .range_base = offsetof(struct tu_prim_varying_map, buffer_stride),
-                      .range = sizeof(uint32_t));
-      nir_def_replace(&instr->def, result);
-      b->shader->info.num_ubos = MAX2(b->shader->info.num_ubos, 1);
       return true;
    }
 
@@ -1599,24 +1551,6 @@ shader_uses_push_consts(nir_shader *shader)
       }
    }
    return false;
-}
-
-static void
-lower_mesh_driver_params(nir_shader *shader, const struct ir3_const_allocations *const_allocs)
-{
-   nir_function_impl *preamble = nir_shader_get_preamble(shader);
-   nir_builder _b = nir_builder_at(nir_before_impl(preamble));
-   nir_builder *b = &_b;
-
-   uint32_t offset_vec4 = const_allocs->consts[IR3_CONST_ALLOC_MESH_DRIVER_PARAMS].offset_vec4 * 4;
-   nir_copy_push_const_to_uniform_ir3(
-      b, nir_imm_int(b, offset_vec4),
-      .base = TU_MESH_TASK_DRAW_ID / 4,
-      .range = (TU_MESH_TASK_VIEW_INDEX - TU_MESH_TASK_DRAW_ID) / 4 + 1);
-
-   nir_foreach_function_impl(impl, shader) {
-      nir_progress(true, impl, nir_metadata_none);
-   }
 }
 
 static bool
@@ -3066,8 +3000,7 @@ template <chip CHIP>
 void
 tu6_emit_vs(struct tu_cs *cs,
             const struct ir3_shader_variant *vs,
-            uint32_t view_mask,
-            bool passthrough)
+            uint32_t view_mask)
 {
    bool multi_pos_output = vs->multi_pos_output;
 
@@ -3097,8 +3030,7 @@ tu6_emit_vs(struct tu_cs *cs,
       .views = multiview_views,
    ));
 
-   /* Mesh draws set the view mask per dispatch, see tu_aqe_emit_view_state(). */
-   if (view_mask && !passthrough &&
+   if (view_mask &&
        cs->device->physical_device->info->props.supports_multiview_mask) {
       tu_cs_emit_regs(cs, PC_STEREO_RENDERING_VIEWMASK(CHIP, view_mask));
    }
@@ -3110,8 +3042,7 @@ tu6_emit_vs(struct tu_cs *cs,
          .views = multiview_views,
       ));
 
-      if (!passthrough)
-         tu_cs_emit_regs(cs, VPC_STEREO_RENDERING_VIEWMASK(CHIP, view_mask));
+      tu_cs_emit_regs(cs, VPC_STEREO_RENDERING_VIEWMASK(CHIP, view_mask));
    }
 
    tu6_emit_vfd_dest<CHIP>(cs, vs);
@@ -3260,8 +3191,7 @@ tu6_emit_variant(struct tu_cs *cs,
                  const struct ir3_shader_variant *xs,
                  struct tu_pvtmem_config *pvtmem_config,
                  uint32_t view_mask,
-                 uint64_t binary_iova,
-                 bool passthrough_vs)
+                 uint64_t binary_iova)
 {
    if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_MESH || stage == MESA_SHADER_TASK) {
       tu6_emit_cs_config<CHIP>(cs, stage, xs, pvtmem_config, binary_iova);
@@ -3274,7 +3204,7 @@ tu6_emit_variant(struct tu_cs *cs,
 
    switch (stage) {
    case MESA_SHADER_VERTEX:
-      tu6_emit_vs<CHIP>(cs, xs, view_mask, passthrough_vs);
+      tu6_emit_vs<CHIP>(cs, xs, view_mask);
       break;
    case MESA_SHADER_TESS_CTRL:
       tu6_emit_hs<CHIP>(cs, xs);
@@ -3293,42 +3223,6 @@ tu6_emit_variant(struct tu_cs *cs,
    }
 
    tu6_emit_xs_constants(cs, stage, xs, binary_iova);
-}
-
-static enum a6xx_format
-get_format_for_comps(unsigned num_components) {
-   switch (num_components) {
-   case 1:
-      return FMT6_32_UINT;
-   case 2:
-      return FMT6_32_32_UINT;
-   case 3:
-      return FMT6_32_32_32_UINT;
-   case 4:
-      return FMT6_32_32_32_32_UINT;
-   default:
-      UNREACHABLE("bad component count");
-   }
-}
-
-static void
-tu7_emit_passthrough_vs(struct tu_cs *cs, struct tu_shader *shader)
-{
-   if (shader->mesh.num_per_vertex_outputs) {
-      tu_cs_emit_pkt4(cs, REG_A6XX_VFD_FETCH_INSTR(0), 2 * shader->mesh.num_per_vertex_outputs);
-      for (unsigned i = 0; i < shader->mesh.num_per_vertex_outputs; i++) {
-         tu_cs_emit(cs, A6XX_VFD_FETCH_INSTR_INSTR(0,
-                           .idx = 0,
-                           .offset = shader->mesh.per_vertex_outputs[i].dword_offset * 4,
-                           .format = get_format_for_comps(shader->mesh.per_vertex_outputs[i].num_components),
-                           .unk30 = 1).value);
-         tu_cs_emit(cs, 1); /* step rate */
-      }
-   }
-
-   tu_cs_emit_regs(cs, A6XX_VFD_VERTEX_BUFFER_STRIDE(0, shader->mesh.num_per_vertex_outputs * 16));
-
-
 }
 
 static VkResult
@@ -3424,7 +3318,6 @@ tu_upload_shader(struct tu_device *dev,
    const struct ir3_shader_variant *binning = v ? v->binning : NULL;
    const struct ir3_shader_variant *safe_const =
       (v->type != MESA_SHADER_MESH && v->type != MESA_SHADER_TASK) ? shader->safe_const_variant : NULL;
-   const struct ir3_shader_variant *passthrough_vs = NULL;
    const struct ir3_shader_variant *safe_const_binning =
       safe_const && v->type == MESA_SHADER_VERTEX ? safe_const->binning : NULL;
 
@@ -3440,7 +3333,7 @@ tu_upload_shader(struct tu_device *dev,
    const unsigned xs_size = 128;
    const unsigned vpc_size = 64 + (v->stream_output.num_outputs != 0 ? 256 : 0);
 
-   for (auto& variant : {v, binning, safe_const, safe_const_binning, passthrough_vs}) {
+   for (auto& variant : {v, binning, safe_const, safe_const_binning}) {
       if (variant) {
          size += xs_size + tu_xs_get_additional_cs_size_dwords(variant);
          size += variant->info.size / 4;
@@ -3506,7 +3399,6 @@ tu_upload_shader(struct tu_device *dev,
    uint64_t binning_iova = tu_upload_variant(&shader->cs, binning);
    uint64_t safe_const_iova = tu_upload_variant(&shader->cs, safe_const);
    uint64_t safe_const_binning_iova = tu_upload_variant(&shader->cs, safe_const_binning);
-   uint64_t passthrough_vs_iova = tu_upload_variant(&shader->cs, passthrough_vs);
 
    struct tu_cs sub_cs;
    tu_cs_begin_sub_stream(&shader->cs, xs_size +
@@ -3520,7 +3412,7 @@ tu_upload_shader(struct tu_device *dev,
 
    TU_CALLX(dev, tu6_emit_variant)(
       &sub_cs, shader->variant->type, shader->variant, &pvtmem_config,
-      hw_view_mask, iova, false);
+      hw_view_mask, iova);
    shader->state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
 
    if (safe_const) {
@@ -3528,7 +3420,7 @@ tu_upload_shader(struct tu_device *dev,
                              tu_xs_get_additional_cs_size_dwords(safe_const), &sub_cs);
       TU_CALLX(dev, tu6_emit_variant)(
          &sub_cs, v->type, safe_const, &pvtmem_config, hw_view_mask,
-         safe_const_iova, false);
+         safe_const_iova);
       shader->safe_const_state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
    }
 
@@ -3537,9 +3429,9 @@ tu_upload_shader(struct tu_device *dev,
                              tu_xs_get_additional_cs_size_dwords(binning), &sub_cs);
       TU_CALLX(dev, tu6_emit_variant)(
          &sub_cs, v->type, binning, &pvtmem_config, hw_view_mask,
-         binning_iova, false);
+         binning_iova);
       /* emit an empty VPC */
-      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, binning, NULL, NULL, NULL, NULL, NULL, NULL);
+      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, binning, NULL, NULL, NULL, NULL, NULL);
       shader->binning_state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
    }
 
@@ -3548,9 +3440,9 @@ tu_upload_shader(struct tu_device *dev,
          tu_xs_get_additional_cs_size_dwords(safe_const_binning), &sub_cs);
       TU_CALLX(dev, tu6_emit_variant)(
          &sub_cs, v->type, safe_const_binning, &pvtmem_config, hw_view_mask,
-         safe_const_binning_iova, false);
+         safe_const_binning_iova);
       /* emit an empty VPC */
-      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, safe_const_binning, NULL, NULL, NULL, NULL, NULL, NULL);
+      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, safe_const_binning, NULL, NULL, NULL, NULL, NULL);
       shader->safe_const_binning_state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
    }
 
@@ -3561,26 +3453,15 @@ tu_upload_shader(struct tu_device *dev,
     */
    if (v->type == MESA_SHADER_GEOMETRY) {
       tu_cs_begin_sub_stream(&shader->cs, vpc_size, &sub_cs);
-      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, v, NULL, NULL, NULL);
+      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, v, NULL, NULL);
       shader->binning_state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
 
       if (safe_const) {
          tu_cs_begin_sub_stream(&shader->cs, vpc_size, &sub_cs);
-         TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, safe_const, NULL, NULL, NULL);
+         TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, safe_const, NULL, NULL);
          shader->safe_const_binning_state =
             tu_cs_end_draw_state(&shader->cs, &sub_cs);
       }
-   }
-
-   if (passthrough_vs) {
-      struct tu_cs sub_cs;
-      tu_cs_begin_sub_stream(&shader->cs, xs_size +
-                             tu_xs_get_additional_cs_size_dwords(passthrough_vs), &sub_cs);
-      TU_CALLX(dev, tu6_emit_variant)(
-         &sub_cs, MESA_SHADER_VERTEX, passthrough_vs, &pvtmem_config,
-         shader->view_mask, passthrough_vs_iova, true);
-      tu7_emit_passthrough_vs(&sub_cs, shader);
-      shader->passthrough_vs_state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
    }
 
    return VK_SUCCESS;
@@ -3907,39 +3788,6 @@ tu_lower_nir(struct tu_device *dev,
       lower_alpha_to_coverage(nir);
 }
 
-static struct ir3_shader_variant *
-compile_passthrough_vs(struct tu_device *dev,
-                       nir_shader *nir,
-                       bool executable_info)
-{
-   struct ir3_shader_nir_options nir_options = {};
-
-   ir3_finalize_nir(dev->compiler, &nir_options, nir);
-
-   struct ir3_const_allocations const_allocs = {};
-   const struct ir3_shader_options options = {
-      .api_wavesize = IR3_SINGLE_ONLY,
-      .real_wavesize = IR3_SINGLE_ONLY,
-      .const_allocs = const_allocs,
-      .nir_options = nir_options,
-   };
-
-   struct ir3_shader *ir3_shader =
-      ir3_shader_from_nir(dev->compiler, nir, &options);
-
-   struct ir3_shader_key ir3_key = {
-      /* Passthrough VS shouldn't use enough constants to consider compiling a non-safeconst variant. */
-      .safe_constlen = true,
-   };
-
-   struct ir3_shader_variant *variant =
-      ir3_shader_create_variant(ir3_shader, &ir3_key, executable_info);
-
-   ir3_shader_destroy(ir3_shader);
-
-   return variant;
-}
-
 VkResult
 tu_shader_create(struct tu_device *dev,
                  struct tu_shader **shader_out,
@@ -4183,36 +4031,6 @@ tu6_get_tessmode(const struct nir_shader *shader)
    default:
       UNREACHABLE("bad tessmode");
    }
-}
-
-static bool
-lower_intrin_per_prim(nir_builder *b, nir_intrinsic_instr *intr, void *unused)
-{
-   if (intr->intrinsic != nir_intrinsic_load_input)
-      return false;
-
-   unsigned slot = nir_intrinsic_io_semantics(intr).location;
-   if (slot != VARYING_SLOT_PRIMITIVE_ID &&
-       slot != VARYING_SLOT_VIEWPORT &&
-       slot != VARYING_SLOT_LAYER &&
-       slot != VARYING_SLOT_PRIMITIVE_SHADING_RATE)
-      return false;
-
-   b->cursor = nir_before_instr(&intr->instr);
-   nir_def *def = nir_load_per_primitive_input(b, 1, 32, intr->src[0].ssa,
-                                               .base = nir_intrinsic_base(intr),
-                                               .component = nir_intrinsic_component(intr),
-                                               .dest_type = nir_intrinsic_dest_type(intr),
-                                               .io_semantics = nir_intrinsic_io_semantics(intr));
-   nir_def_replace(&intr->def, def);
-   b->shader->info.per_primitive_inputs |= BITFIELD64_BIT(slot);
-   return true;
-}
-
-static bool
-tu_nir_lower_fs_per_prim(nir_shader *nir)
-{
-   return nir_shader_intrinsics_pass(nir, lower_intrin_per_prim, nir_metadata_control_flow, NULL);
 }
 
 /* Replaces the task and mesh shaders with compute shaders feeding a
@@ -4599,7 +4417,7 @@ tu_empty_shader_create(struct tu_device *dev,
 
    struct tu_cs sub_cs;
    tu_cs_begin_sub_stream(&shader->cs, 32, &sub_cs);
-   TU_CALLX(dev, tu6_emit_variant)(&sub_cs, stage, NULL, &pvtmem_config, 0, 0, false);
+   TU_CALLX(dev, tu6_emit_variant)(&sub_cs, stage, NULL, &pvtmem_config, 0, 0);
    shader->state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
 
    *shader_out = shader;
