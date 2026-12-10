@@ -270,6 +270,7 @@ struct tu_shader_key {
 struct tu_shader_info {
    bool per_layer_viewport;
    struct tu_mesh_state mesh;
+   struct tu_mesh_layout aqe_layout;
 };
 
 extern const struct vk_pipeline_cache_object_ops tu_shader_ops;

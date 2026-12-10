@@ -144,6 +144,11 @@
 /* Native mesh draws write their varyings to GMEM below this offset. */
 #define TU8_MESH_GMEM_END 0x1068000
 
+/* Number of vec4 consts at the start of the const file of task and mesh
+ * shaders that the AQE writes.
+ */
+#define TU_MESH_AQE_CONST_VEC4 9
+
 /* Most task and mesh chunks a single AQE dispatch is given. */
 #define TU_MESH_MAX_TASK_CHUNK_COUNT 256
 #define TU_MESH_MAX_MESH_CHUNK_COUNT 4096

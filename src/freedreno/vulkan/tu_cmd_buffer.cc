@@ -3508,7 +3508,11 @@ tu6_sysmem_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
    tu_cs_emit(cs, 0x0);
 
-   tu_emit_cache_flush_ccu<CHIP>(cmd, cs, TU_CMD_CCU_SYSMEM);
+   /* Native mesh draws need GMEM space for their varyings. */
+   bool native_mesh = cmd->state.rp.has_mesh &&
+      cmd->device->physical_device->mesh_shader_mode == TU_MESH_SHADER_NATIVE;
+   tu_emit_cache_flush_ccu<CHIP>(cmd, cs, native_mesh ? TU_CMD_CCU_SYSMEM_MESH
+                                                      : TU_CMD_CCU_SYSMEM);
 
    tu_cs_emit_pkt7(cs, CP_SET_VISIBILITY_OVERRIDE, 1);
    tu_cs_emit(cs, 0x1);
@@ -10547,6 +10551,102 @@ tu8_emit_mesh_dispatch(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_cs_emit(cs, TU8_MESH_COUNT_SIZE);
 }
 
+
+/* Native mesh draws are dispatched once per view of the mesh shader's view
+ * mask, each with only that view enabled.
+ */
+template <chip CHIP>
+static void
+tu8_draw_mesh_tasks(struct tu_cmd_buffer *cmd, uint32_t x, uint32_t y,
+                    uint32_t z)
+{
+   struct tu_cs *cs = &cmd->draw_cs;
+
+   const struct tu_mesh_layout *l = tu8_mesh_draw_begin<CHIP>(cmd, cs);
+   if (!l)
+      return;
+
+   uint32_t view_mask = cmd->state.shaders[MESA_SHADER_MESH]->view_mask;
+   unsigned dispatch = 0;
+   u_foreach_bit (view, MAX2(view_mask, 1)) {
+      tu8_emit_mesh_view_state<CHIP>(cs, view_mask, view, 0);
+      tu8_emit_mesh_dispatch<CHIP>(cmd, cs, l, x, y, z, 0, dispatch++);
+   }
+
+   tu8_mesh_draw_end<CHIP>(cmd, cs);
+}
+
+template <chip CHIP>
+static void
+tu8_draw_mesh_tasks_indirect(struct tu_cmd_buffer *cmd, uint64_t iova,
+                             uint32_t draw_count, uint32_t stride)
+{
+   struct tu_cs *cs = &cmd->draw_cs;
+
+   const struct tu_mesh_layout *l = tu8_mesh_draw_begin<CHIP>(cmd, cs);
+   if (!l)
+      return;
+
+   uint32_t view_mask = cmd->state.shaders[MESA_SHADER_MESH]->view_mask;
+   unsigned dispatch = 0;
+   for (uint32_t i = 0; i < draw_count; i++) {
+      u_foreach_bit (view, MAX2(view_mask, 1)) {
+         tu8_emit_mesh_view_state<CHIP>(cs, view_mask, view, i);
+         tu8_emit_mesh_dispatch<CHIP>(cmd, cs, l, 0, 0, 0,
+                                      iova + (uint64_t) i * stride,
+                                      dispatch++);
+      }
+   }
+
+   tu8_mesh_draw_end<CHIP>(cmd, cs);
+}
+
+template <chip CHIP>
+static void
+tu8_draw_mesh_tasks_indirect_count(struct tu_cmd_buffer *cmd, uint64_t iova,
+                                   uint64_t count_iova,
+                                   uint32_t max_draw_count, uint32_t stride)
+{
+   struct tu_cs *cs = &cmd->draw_cs;
+
+   const struct tu_mesh_layout *l = tu8_mesh_draw_begin<CHIP>(cmd, cs);
+   if (!l)
+      return;
+
+   struct tu_cs_memory always_one;
+   VkResult result = tu_cs_alloc(&cmd->sub_cs, 1, 1, &always_one);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+   *always_one.map = 0xffffffff;
+
+   uint32_t view_mask = cmd->state.shaders[MESA_SHADER_MESH]->view_mask;
+   unsigned skip_dwords = tu8_mesh_view_state_dwords(view_mask) +
+                          TU8_MESH_DISPATCH_INDIRECT_DWORDS;
+   unsigned dispatch = 0;
+   for (uint32_t i = 0; i < max_draw_count; i++) {
+      u_foreach_bit (view, MAX2(view_mask, 1)) {
+         /* Skips the view state and dispatch below when i >= count. */
+         tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
+         tu_cs_emit_qw(cs, always_one.iova);
+         tu_cs_emit_qw(cs, count_iova);
+         tu_cs_emit(cs, i);
+         tu_cs_emit(cs, 1);
+
+         tu_cs_reserve(cs, skip_dwords + 1);
+         tu_cs_emit_pkt7(cs, CP_NOP, skip_dwords);
+
+         tu8_emit_mesh_view_state<CHIP>(cs, view_mask, view, i);
+         tu8_emit_mesh_dispatch<CHIP>(cmd, cs, l, 0, 0, 0,
+                                      iova + (uint64_t) i * stride,
+                                      dispatch++);
+      }
+   }
+
+   tu8_mesh_draw_end<CHIP>(cmd, cs);
+}
+
 /* Devices without HW multiview emulate it by replaying every draw once per
  * view, with the view index handed to the VS through a driver param which the
  * shader forwards to gl_Layer (see tu_nir_lower_multiview()).
@@ -11618,14 +11718,13 @@ tu_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
 
-   if (!groupCountX || !groupCountY || !groupCountZ)
-      return;
-
    if (cmd->device->physical_device->mesh_shader_mode == TU_MESH_SHADER_NATIVE) {
-      tu_aqe_draw_mesh_tasks<CHIP>(commandBuffer, groupCountX, groupCountY,
-                                   groupCountZ);
+      tu8_draw_mesh_tasks<CHIP>(cmd, groupCountX, groupCountY, groupCountZ);
       return;
    }
+
+   if (!groupCountX || !groupCountY || !groupCountZ)
+      return;
 
    struct tu_mesh_draw draw = {
       .groups = { groupCountX, groupCountY, groupCountZ },
@@ -11649,8 +11748,9 @@ tu_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer,
       return;
 
    if (cmd->device->physical_device->mesh_shader_mode == TU_MESH_SHADER_NATIVE) {
-      tu_aqe_draw_mesh_tasks_indirect<CHIP>(commandBuffer, _buffer, offset,
-                                            drawCount, stride);
+      tu8_draw_mesh_tasks_indirect<CHIP>(cmd,
+                                         vk_buffer_address(&buf->vk, offset),
+                                         drawCount, stride);
       return;
    }
 
@@ -11681,9 +11781,10 @@ tu_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer,
       return;
 
    if (cmd->device->physical_device->mesh_shader_mode == TU_MESH_SHADER_NATIVE) {
-      tu_aqe_draw_mesh_tasks_indirect_count<CHIP>(commandBuffer, _buffer, offset,
-                                                  countBuffer, countBufferOffset,
-                                                  maxDrawCount, stride);
+      tu8_draw_mesh_tasks_indirect_count<CHIP>(
+         cmd, vk_buffer_address(&buf->vk, offset),
+         vk_buffer_address(&count_buf->vk, countBufferOffset),
+         maxDrawCount, stride);
       return;
    }
 

@@ -1651,9 +1651,6 @@ tu6_emit_program_config(struct tu_cs *cs,
    if (gs || hs) {
       tu6_emit_geom_tess_consts<CHIP>(cs, vs, hs, ds, gs);
    }
-
-   if (mesh)
-      tu6_emit_prim_varying_map<CHIP>(cs, mesh, fs, per_prim_out);
 }
 
 static enum a8xx_mesh_prim_type
@@ -2440,6 +2437,14 @@ tu_pipeline_allocate_cs(struct tu_device *dev,
                              VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
                              VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)) {
          size += tu6_load_state_size(pipeline, layout);
+
+         const struct tu_shader *mesh = pipeline->shaders[MESA_SHADER_MESH];
+         const struct tu_shader *fs = pipeline->shaders[MESA_SHADER_FRAGMENT];
+         if (tu_shader_is_native_mesh(mesh)) {
+            uint32_t fs_dwords =
+               fs ? MAX2(fs->state.size, fs->safe_const_state.size) : 0;
+            size += tu8_mesh_program_state_size(&mesh->aqe_layout, fs_dwords);
+         }
       }
    } else {
       size += tu6_load_state_size(pipeline, layout);
@@ -3324,13 +3329,13 @@ tu_emit_program_state(struct tu_cs *sub_cs,
       variants[stage] = shaders[stage] ? shaders[stage]->variant : NULL;
    }
 
-   if (shaders[MESA_SHADER_MESH]) {
-      variants[MESA_SHADER_VERTEX] = shaders[MESA_SHADER_MESH]->passthrough_vs;
-      draw_states[MESA_SHADER_VERTEX] = shaders[MESA_SHADER_MESH]->passthrough_vs_state;
-   }
+   const struct tu_shader *mesh = shaders[MESA_SHADER_MESH];
 
    uint32_t safe_variants =
       ir3_trim_constlen(variants, dev->compiler);
+   /* Task and mesh shaders have no safe-const variants. */
+   safe_variants &= ~(BITFIELD_BIT(MESA_SHADER_TASK) |
+                      BITFIELD_BIT(MESA_SHADER_MESH));
 
    unsigned dynamic_descriptor_sizes[MAX_SETS] = { };
 
@@ -3359,7 +3364,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
    }
 
    for (unsigned i = 0; i < ARRAY_SIZE(variants); i++) {
-      if (!variants[i] || (variants[MESA_SHADER_MESH] && i == MESA_SHADER_VERTEX))
+      if (!variants[i])
          continue;
 
       tu_pipeline_set_linkage(&prog->link[i],
@@ -3403,13 +3408,34 @@ tu_emit_program_state(struct tu_cs *sub_cs,
    tu6_emit_program_config<CHIP>(&prog_cs, prog, shaders, variants, &per_prim);
    prog->config_state = tu_cs_end_draw_state(sub_cs, &prog_cs);
 
-   if (shaders[MESA_SHADER_MESH]) {
-      tu_cs_begin_sub_stream(sub_cs, A8XX_MESH_SHADER_DWORDS, &prog_cs);
-      tu8_emit_mesh_shader_descriptor(&prog_cs, &per_prim, shaders);
-      struct tu_draw_state descriptor = tu_cs_end_draw_state(sub_cs, &prog_cs);
-      prog->mesh_shader_descriptor = descriptor.iova;
+   if (mesh) {
+      struct tu_shader *fs_shader = shaders[MESA_SHADER_FRAGMENT];
+      bool real_fs = fs_shader != dev->empty_fs &&
+                     fs_shader != dev->empty_fs_fdm;
+      const struct tu_mesh_layout *l = &mesh->aqe_layout;
 
-      tu_mesh_calc_buffer_layout(dev, prog, &per_prim, shaders);
+      tu8_emit_mesh_program_state(sub_cs, prog, l, shaders[MESA_SHADER_TASK],
+                                  mesh, fs_shader,
+                                  draw_states[MESA_SHADER_FRAGMENT],
+                                  variants[MESA_SHADER_FRAGMENT], real_fs);
+
+      prog->hs_state = prog->ds_state = prog->gs_state =
+         prog->gs_binning_state = (struct tu_draw_state) {};
+
+      const struct ir3_shader_variant *fs = variants[MESA_SHADER_FRAGMENT];
+      prog->per_view_viewport =
+         !l->writes_viewport &&
+         (dev->vk.enabled_features.multiviewPerViewViewports ||
+          (fs_shader->fs.has_fdm &&
+           dev->physical_device->info->props.has_per_view_viewport));
+      prog->per_layer_viewport = mesh->per_layer_viewport;
+      prog->fake_single_viewport =
+         (prog->per_view_viewport &&
+          !dev->vk.enabled_features.multiviewPerViewViewports) ||
+         prog->per_layer_viewport;
+      prog->writes_shading_rate = l->writes_shading_rate;
+      prog->reads_shading_rate = fs->reads_shading_rate;
+      return;
    }
 
    prog->vs_state = draw_states[MESA_SHADER_VERTEX];
@@ -3419,7 +3445,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
    */
    if (variants[MESA_SHADER_GEOMETRY]) {
       prog->vs_binning_state = prog->vs_state;
-   } else if (!variants[MESA_SHADER_MESH]) {
+   } else {
       prog->vs_binning_state =
          (safe_variants & (1u << MESA_SHADER_VERTEX))
             ? shaders[MESA_SHADER_VERTEX]->safe_const_binning_state
@@ -3442,7 +3468,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
    const struct ir3_shader_variant *fs = variants[MESA_SHADER_FRAGMENT];
 
    tu_cs_begin_sub_stream(sub_cs, 512, &prog_cs);
-   tu6_emit_vpc<CHIP>(&prog_cs, vs, hs, ds, gs, fs, shaders[MESA_SHADER_MESH] ? &per_prim : NULL, NULL);
+   tu6_emit_vpc<CHIP>(&prog_cs, vs, hs, ds, gs, fs, NULL, NULL);
    prog->vpc_state = tu_cs_end_draw_state(sub_cs, &prog_cs);
 
    const struct ir3_shader_variant *last_variant;
@@ -3455,10 +3481,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
       last_variant = ds;
    } else {
       last_variant = vs;
-      if (shaders[MESA_SHADER_MESH])
-         last_shader = shaders[MESA_SHADER_MESH];
-      else
-         last_shader = shaders[MESA_SHADER_VERTEX];
+      last_shader = shaders[MESA_SHADER_VERTEX];
    }
 
    prog->per_view_viewport =
@@ -3471,7 +3494,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
       (prog->per_view_viewport &&
        !dev->vk.enabled_features.multiviewPerViewViewports) ||
       prog->per_layer_viewport;
-   prog->writes_shading_rate = last_variant->writes_shading_rate || per_prim.writes_shading_rate;
+   prog->writes_shading_rate = last_variant->writes_shading_rate;
    prog->reads_shading_rate = fs->reads_shading_rate;
 }
 
