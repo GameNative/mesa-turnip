@@ -1258,7 +1258,7 @@ build_copy_memory_indirect_fs_shader(bool uint)
    nir_builder _b =
       nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
                                      uint ? "copy memory to image indirect uint fs"
-                                          : "copy memory to image indirect fs");
+                                          : "copy memory to image indirect float fs");
    nir_builder *b = &_b;
 
    nir_variable *out_color =
