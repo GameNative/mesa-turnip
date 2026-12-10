@@ -2995,17 +2995,8 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
          physical_device->info->props.has_indexed_draw_split_quirk &&
          physical_device->instance->drirc.misc.split_indexed_draws;
       device->split_indexed_draws =
-         physical_device->info->chip >= A8XX &&
-         debug_get_bool_option("TU_DIAGNOSTIC_SPLIT_INDEXED", split_default);
-      int64_t chunk = debug_get_num_option("TU_DIAGNOSTIC_INDEXED_CHUNK",
-                                           split_default ? 6144 : 1536);
-      chunk = CLAMP(chunk, 3, 49152);
-      device->indexed_draw_chunk = (uint32_t) (chunk / 3 * 3);
-      if (TU_DEBUG(STARTUP))
-         mesa_logi("Indexed draw split: %s, chunk=%u, application default=%s",
-                   device->split_indexed_draws ? "enabled" : "disabled",
-                   device->indexed_draw_chunk,
-                   split_default ? "enabled" : "disabled");
+         split_default && physical_device->info->chip >= A8XX;
+      device->indexed_draw_chunk = split_default ? 6144 : 1536;
    }
    device->vm_bind_fence_fd = -1;
 
