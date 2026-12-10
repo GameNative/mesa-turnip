@@ -1167,10 +1167,6 @@ tu_get_physical_device_properties_1_3(struct tu_physical_device *pdevice,
       p->minSubgroupSize == p->maxSubgroupSize
          ? VK_SHADER_STAGE_ALL
          : (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
-   if (pdevice->instance->drirc.misc.compute_mesh_shader) {
-      p->requiredSubgroupSizeStages |=
-         VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
-   }
 
    p->maxInlineUniformBlockSize = MAX_INLINE_UBO_RANGE;
    p->maxPerStageDescriptorInlineUniformBlocks = MAX_INLINE_UBOS;
