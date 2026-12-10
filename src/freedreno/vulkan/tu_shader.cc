@@ -3506,6 +3506,8 @@ tu_lower_nir(struct tu_device *dev,
              const struct ir3_shader_key *ir3_key,
              struct tu_shader_info *info)
 {
+   NIR_PASS(_, nir, tu_nir_lower_cooperative_matrix);
+
    const nir_opt_access_options access_options = {
       .is_vulkan = true,
    };

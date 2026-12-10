@@ -206,6 +206,14 @@ tu_subgroup_size(const struct tu_physical_device *device)
           (device->expose_double_threadsize ? 2 : 1);
 }
 
+/* The cooperative matrix lowering assumes one 64-wide wave per subgroup. */
+static bool
+tu_has_cooperative_matrix(const struct tu_physical_device *device)
+{
+   return device->info->threadsize_base == 64 &&
+          !device->expose_double_threadsize;
+}
+
 static void
 get_device_extensions(const struct tu_physical_device *device,
                       struct vk_device_extension_table *ext)
@@ -229,6 +237,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_buffer_device_address = true,
       .KHR_calibrated_timestamps = has_calibrated_timestamps,
       .KHR_compute_shader_derivatives = true,
+      .KHR_cooperative_matrix = tu_has_cooperative_matrix(device),
       .KHR_copy_commands2 = true,
       .KHR_copy_memory_indirect = true,
       .KHR_create_renderpass2 = true,
@@ -612,6 +621,11 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* VK_KHR_compute_shader_derivatives */
    features->computeDerivativeGroupQuads = pdevice->info->chip >= 7;
    features->computeDerivativeGroupLinear = true;
+
+   /* VK_KHR_cooperative_matrix */
+   features->cooperativeMatrix = tu_has_cooperative_matrix(pdevice);
+   features->cooperativeMatrixRobustBufferAccess =
+      tu_has_cooperative_matrix(pdevice);
 
    /* VK_KHR_copy_memory_indirect */
    features->indirectMemoryCopy = true;
@@ -1366,6 +1380,10 @@ tu_get_properties(struct tu_physical_device *pdevice,
 
    /* VK_KHR_compute_shader_derivatives */
    props->meshAndTaskShaderDerivatives = false;
+
+   /* VK_KHR_cooperative_matrix */
+   props->cooperativeMatrixSupportedStages =
+      tu_has_cooperative_matrix(pdevice) ? VK_SHADER_STAGE_COMPUTE_BIT : 0;
 
    /* VK_KHR_copy_memory_indirect */
    props->supportedQueues = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
@@ -4594,6 +4612,57 @@ tu_GetMemoryHostPointerPropertiesEXT(
 
    pMemoryHostPointerProperties->memoryTypeBits = type_bits;
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+   VkPhysicalDevice physicalDevice,
+   uint32_t *pPropertyCount,
+   VkCooperativeMatrixPropertiesKHR *pProperties)
+{
+   VK_FROM_HANDLE(tu_physical_device, pdevice, physicalDevice);
+   VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixPropertiesKHR, out, pProperties,
+                          pPropertyCount);
+
+   if (!tu_has_cooperative_matrix(pdevice))
+      return vk_outarray_status(&out);
+
+   static const struct {
+      uint32_t k;
+      VkComponentTypeKHR ab_type;
+      VkComponentTypeKHR c_type;
+      bool saturating;
+   } configs[] = {
+      { 16, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, false },
+      { 16, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, false },
+      { 8, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, false },
+      { 32, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, true },
+      { 32, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, true },
+      { 32, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, false },
+      { 32, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, false },
+   };
+   static const uint32_t n_sizes[] = { 64, 32, 16 };
+
+   for (unsigned n = 0; n < ARRAY_SIZE(n_sizes); n++) {
+      for (unsigned i = 0; i < ARRAY_SIZE(configs); i++) {
+         vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
+            *p = (VkCooperativeMatrixPropertiesKHR) {
+               .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+               .MSize = 64,
+               .NSize = n_sizes[n],
+               .KSize = configs[i].k,
+               .AType = configs[i].ab_type,
+               .BType = configs[i].ab_type,
+               .CType = configs[i].c_type,
+               .ResultType = configs[i].c_type,
+               .saturatingAccumulation = configs[i].saturating,
+               .scope = VK_SCOPE_SUBGROUP_KHR,
+            };
+         }
+      }
+   }
+
+   return vk_outarray_status(&out);
 }
 
 VKAPI_ATTR void VKAPI_CALL
