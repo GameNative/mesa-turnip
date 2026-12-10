@@ -184,6 +184,8 @@ tu_image_view_init(struct tu_device *device,
       vk_ycbcr_conversion_from_handle(ycbcr_conversion->conversion) : NULL;
    const VkImageViewSampleWeightCreateInfoQCOM *sample_weights =
       vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_SAMPLE_WEIGHT_CREATE_INFO_QCOM);
+   const VkImageViewASTCDecodeModeEXT *astc_decode_mode =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_ASTC_DECODE_MODE_EXT);
 
    vk_image_view_init(&device->vk, &iview->vk, pCreateInfo);
    assert(iview->vk.format != VK_FORMAT_UNDEFINED);
@@ -272,6 +274,19 @@ tu_image_view_init(struct tu_device *device,
    if (conversion) {
       args.chroma_offsets[0] = static_cast<enum fdl_chroma_location>(conversion->state.chroma_offsets[0]);
       args.chroma_offsets[1] = static_cast<enum fdl_chroma_location>(conversion->state.chroma_offsets[1]);
+   }
+
+   if (astc_decode_mode && device->physical_device->info->chip >= 8) {
+      switch (astc_decode_mode->decodeMode) {
+      case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+         args.astc_decode_mode = FDL_ASTC_DECODE_E5B9G9R9;
+         break;
+      case VK_FORMAT_R8G8B8A8_UNORM:
+         args.astc_decode_mode = FDL_ASTC_DECODE_UNORM8;
+         break;
+      default:
+         break;
+      }
    }
 
    if (sample_weights) {

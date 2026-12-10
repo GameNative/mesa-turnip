@@ -334,6 +334,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_zero_initialize_workgroup_memory = true,
 
       .EXT_4444_formats = true,
+      .EXT_astc_decode_mode = device->info->chip >= 8,
       .EXT_attachment_feedback_loop_dynamic_state = true,
       .EXT_attachment_feedback_loop_layout = true,
       .EXT_border_color_swizzle = true,
@@ -823,6 +824,9 @@ tu_get_features(struct tu_physical_device *pdevice,
 
    /* VK_EXT_frame_boundary */
    features->frameBoundary = true;
+
+   /* VK_EXT_astc_decode_mode */
+   features->decodeModeSharedExponent = false;
 
    /* VK_EXT_fragment_density_map */
    features->fragmentDensityMap = true;
