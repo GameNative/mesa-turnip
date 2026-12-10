@@ -364,6 +364,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
       .EXT_fragment_density_map = true,
       .EXT_fragment_density_map_offset = true,
+      .EXT_frame_boundary = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -809,6 +810,9 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->extendedDynamicState3CoverageReductionMode = false;
    features->extendedDynamicState3RepresentativeFragmentTestEnable = false;
    features->extendedDynamicState3ColorBlendAdvanced = false;
+
+   /* VK_EXT_frame_boundary */
+   features->frameBoundary = true;
 
    /* VK_EXT_fragment_density_map */
    features->fragmentDensityMap = true;
