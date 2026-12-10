@@ -1163,6 +1163,12 @@ tu_get_physical_device_properties_1_2(struct tu_physical_device *pdevice,
    p->supportedStencilResolveModes  =
       VK_RESOLVE_MODE_SAMPLE_ZERO_BIT |
       VK_RESOLVE_MODE_CUSTOM_BIT_EXT;
+   if (pdevice->info->chip >= A8XX) {
+      p->supportedDepthResolveModes |= VK_RESOLVE_MODE_AVERAGE_BIT |
+                                       VK_RESOLVE_MODE_MIN_BIT |
+                                       VK_RESOLVE_MODE_MAX_BIT;
+      p->supportedStencilResolveModes |= VK_RESOLVE_MODE_MIN_BIT;
+   }
    p->independentResolveNone  = false;
    p->independentResolve      = false;
 
