@@ -166,6 +166,8 @@ struct tu_shader
           */
          bool sample_shading;
          bool has_fdm;
+         /* The shader uses VK_EXT_fragment_shader_interlock. */
+         bool uses_interlock;
 
          uint16_t dynamic_input_attachments_used;
 

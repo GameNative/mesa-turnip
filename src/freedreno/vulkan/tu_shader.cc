@@ -3827,6 +3827,14 @@ tu_shader_create(struct tu_device *dev,
 {
    struct tu_shader *shader = tu_shader_init(dev, key_data, key_size);
 
+   const bool fs_uses_interlock = nir->info.stage == MESA_SHADER_FRAGMENT &&
+      (nir->info.fs.pixel_interlock_ordered ||
+       nir->info.fs.pixel_interlock_unordered ||
+       nir->info.fs.sample_interlock_ordered ||
+       nir->info.fs.sample_interlock_unordered ||
+       nir->info.fs.shading_rate_interlock_ordered ||
+       nir->info.fs.shading_rate_interlock_unordered);
+
    if (!shader)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
@@ -3959,6 +3967,7 @@ tu_shader_create(struct tu_device *dev,
       const struct ir3_shader_variant *fs = shader->variant;
       shader->fs.sample_shading = fs->sample_shading;
       shader->fs.has_fdm = key->fragment_density_map;
+      shader->fs.uses_interlock = fs_uses_interlock;
       if (fs->has_kill || fs->writes_smask)
          shader->fs.lrz.status |= TU_LRZ_FORCE_DISABLE_WRITE;
       if (fs->no_earlyz)

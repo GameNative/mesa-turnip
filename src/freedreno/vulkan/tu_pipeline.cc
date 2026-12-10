@@ -5132,7 +5132,14 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
    if (!builder->device->physical_device->info->props.has_coherent_ubwc_flag_caches) {
       const bool fs_uses_dynamic_inputs = pipeline->shaders[MESA_SHADER_FRAGMENT] &&
                                           pipeline->shaders[MESA_SHADER_FRAGMENT]->fs.dynamic_input_attachments_used;
-      const bool static_feedback = tu_pipeline_has_static_feedback(pipeline, builder->graphics_state.pipeline_flags);
+      /* Fragment shader interlock relies on the same ordering as
+       * rasterization order attachment access.
+       */
+      const bool fs_uses_interlock = pipeline->shaders[MESA_SHADER_FRAGMENT] &&
+                                     pipeline->shaders[MESA_SHADER_FRAGMENT]->fs.uses_interlock;
+      const bool static_feedback =
+         tu_pipeline_has_static_feedback(pipeline, builder->graphics_state.pipeline_flags) ||
+         fs_uses_interlock;
 
       pipeline->prim_order.sysmem_single_prim_mode = static_feedback;
 
@@ -5140,7 +5147,8 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
                       TU_DYNAMIC_STATE_PRIM_MODE_SYSMEM,
                       has_raster_order_state && !fs_uses_dynamic_inputs,
                       pipeline->output.raster_order_attachment_access ||
-                      pipeline->ds.raster_order_attachment_access,
+                      pipeline->ds.raster_order_attachment_access ||
+                      fs_uses_interlock,
                       vk_pipeline_flags_feedback_loops(builder->graphics_state.pipeline_flags),
                       false,
                       &pipeline->prim_order.sysmem_single_prim_mode);
@@ -5413,7 +5421,9 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
                                           TU_CMD_DIRTY_FEEDBACK_LOOPS |
                                           TU_CMD_DIRTY_FS |
                                           TU_CMD_DIRTY_DYNAMIC_FEEDBACK),
-                      cmd->state.raster_order_attachment_access,
+                      cmd->state.raster_order_attachment_access ||
+                      (cmd->state.shaders[MESA_SHADER_FRAGMENT] &&
+                       cmd->state.shaders[MESA_SHADER_FRAGMENT]->fs.uses_interlock),
                       cmd->vk.dynamic_graphics_state.feedback_loops |
                       cmd->state.pipeline_feedback_loops,
                       tu_fs_reads_dynamic_feedback_input(cmd, cmd->state.shaders[MESA_SHADER_FRAGMENT]),
@@ -5504,7 +5514,15 @@ tu_pipeline_builder_parse_rasterization_order(
 
    enum a6xx_single_prim_mode gmem_prim_mode = NO_FLUSH;
 
-   if (raster_order_attachment_access) {
+   const bool fs_uses_interlock = pipeline->shaders[MESA_SHADER_FRAGMENT] &&
+      pipeline->shaders[MESA_SHADER_FRAGMENT]->fs.uses_interlock;
+
+   if (fs_uses_interlock) {
+      /* VK_EXT_fragment_shader_interlock: fragments of overlapping
+       * primitives run in rasterization order.
+       */
+      gmem_prim_mode = FLUSH_PER_OVERLAP_AND_OVERWRITE;
+   } else if (raster_order_attachment_access) {
       /* VK_EXT_rasterization_order_attachment_access:
        *
        * This extension allow access to framebuffer attachments when used as
