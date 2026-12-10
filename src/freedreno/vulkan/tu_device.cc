@@ -95,6 +95,9 @@ tu_physical_device_compiler_options_init(struct tu_physical_device *device,
    if (device->info->props.max_storage_buffer_range_bytes < TU_D3D12_MAX_STORAGE_BUFFER_RANGE_BYTES) {
       assert(fd_dev_gen(&device->dev_id) <= 7);
       device->compiler_options.enable_ssbo_emulation = instance->drirc.misc.enable_ssbo_emulation;
+      if (fd_dev_gen(&device->dev_id) == 7 &&
+          instance->drirc.misc.legacy_minprecision_compat)
+         device->compiler_options.enable_ssbo_emulation = true;
    }
 
    device->compiler_options.allow_oob_indirect_ubo_loads =
@@ -204,6 +207,17 @@ tu_subgroup_size(const struct tu_physical_device *device)
 {
    return device->info->threadsize_base *
           (device->expose_double_threadsize ? 2 : 1);
+}
+
+/* tu_legacy_minprecision_compat: hide 16-bit float shader math and
+ * descriptor buffers on A6XX/A7XX for games that need them unavailable.
+ */
+static bool
+tu_legacy_minprecision_compat(const struct tu_physical_device *device)
+{
+   return device->instance->drirc.misc.legacy_minprecision_compat &&
+          (fd_dev_gen(&device->dev_id) == 6 ||
+           fd_dev_gen(&device->dev_id) == 7);
 }
 
 static void
@@ -445,6 +459,9 @@ get_device_extensions(const struct tu_physical_device *device,
       .VALVE_fragment_density_map_layered = device->info->props.has_hw_multiview,
       .VALVE_mutable_descriptor_type = true,
    } };
+
+   if (tu_legacy_minprecision_compat(device))
+      ext->EXT_descriptor_buffer = false;
 }
 
 static void
@@ -734,6 +751,14 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->descriptorBufferCaptureReplay = pdevice->has_set_iova;
    features->descriptorBufferImageLayoutIgnored = true;
    features->descriptorBufferPushDescriptors = true;
+
+   if (tu_legacy_minprecision_compat(pdevice)) {
+      features->shaderFloat16 = false;
+      features->descriptorBuffer = false;
+      features->descriptorBufferCaptureReplay = false;
+      features->descriptorBufferImageLayoutIgnored = false;
+      features->descriptorBufferPushDescriptors = false;
+   }
 
    /* VK_EXT_device_address_binding_report */
    features->reportAddressBinding = true;
