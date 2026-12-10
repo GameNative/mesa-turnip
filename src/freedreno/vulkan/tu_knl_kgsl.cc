@@ -1296,7 +1296,7 @@ kgsl_syncobj_wait_any(struct tu_device* device, struct kgsl_syncobj **syncobjs, 
          struct pollfd *poll_fd = static_cast<struct pollfd *>(u_vector_add(&poll_fds));
          poll_fd->fd = timestamp_to_fd(sync->queue, sync->timestamp);
          if (poll_fd->fd < 0) {
-            result = kgsl_sync_error(device, "timestamp fence creation", errno);
+            result = vk_device_set_lost(&device->vk, "KGSL wait-any fence creation failed");
             goto finish;
          }
          owned_fds++;
@@ -1316,7 +1316,7 @@ kgsl_syncobj_wait_any(struct tu_device* device, struct kgsl_syncobj **syncobjs, 
          struct pollfd *poll_fd = static_cast<struct pollfd *>(u_vector_add(&poll_fds));
          poll_fd->fd = timestamp_to_fd(queue, lowest_timestamp);
          if (poll_fd->fd < 0) {
-            result = kgsl_sync_error(device, "timestamp fence creation", errno);
+            result = vk_device_set_lost(&device->vk, "KGSL wait-any fence creation failed");
             goto finish;
          }
          owned_fds++;
