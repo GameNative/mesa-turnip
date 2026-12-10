@@ -403,7 +403,8 @@ kgsl_align_flag(uint64_t align)
 static bool
 kgsl_bo_needs_alias(struct tu_device *dev, enum tu_bo_alloc_flags flags)
 {
-   return (flags & TU_BO_ALLOC_NO_32B_ROLLOVER) &&
+   return !TU_DEBUG_START(NO_IB_ALIAS) &&
+          (flags & TU_BO_ALLOC_NO_32B_ROLLOVER) &&
           dev->physical_device->has_sparse &&
           dev->physical_device->info->chip >= A8XX;
 }

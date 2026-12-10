@@ -58,6 +58,7 @@ static const struct debug_control tu_debug_options[] = {
    { "computeroundrobin", TU_DEBUG_COMPUTE_ROUND_ROBIN },
    { "gmem_warmup", TU_DEBUG_GMEM_WARMUP },
    { "notimelinesync", TU_DEBUG_NO_TIMELINE_SYNC },
+   { "noibalias", TU_DEBUG_NO_IB_ALIAS },
    { "dgc", TU_DEBUG_DGC },
    { NULL, 0 }
 };
