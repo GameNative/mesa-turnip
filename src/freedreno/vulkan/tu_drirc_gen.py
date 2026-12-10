@@ -126,6 +126,10 @@ def declare_options():
         B("tu_disable_conservative_fdm_binning", False,
           "Don't enable conservative rasterization during binning of a renderpass with FDM, for non-identity FDM tiles may result in tiny see-through gaps in the geometry in places with dense geometry. Improves performance up to 4% on A7XX.",
           c_name="disable_conservative_fdm_binning"),
+
+        B("tu_sync_renderpass_cache", False,
+          "Clean UCHE and wait for idle before the CCU setup at the start of each render pass on A8XX",
+          c_name="sync_renderpass_cache"),
     ]
 
     features_options = []

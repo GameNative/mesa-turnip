@@ -861,6 +861,20 @@ tu_emit_cache_flush_ccu(struct tu_cmd_buffer *cmd_buffer,
 }
 TU_GENX(tu_emit_cache_flush_ccu);
 
+/* Some games on A8XX need the UCHE cleaned and all preceding work finished
+ * before the CCU setup at the start of a render pass. Called right before
+ * the render-pass tu_emit_cache_flush_ccu(), which emits the flush.
+ */
+template <chip CHIP>
+static void
+tu_sync_renderpass_cache(struct tu_cmd_buffer *cmd)
+{
+   if (CHIP >= A8XX && cmd->device->instance->drirc.misc.sync_renderpass_cache) {
+      cmd->state.cache.flush_bits |=
+         TU_CMD_FLAG_CACHE_CLEAN | TU_CMD_FLAG_WAIT_FOR_IDLE;
+   }
+}
+
 template <chip CHIP>
 static void
 tu6_emit_zs(struct tu_cmd_buffer *cmd,
@@ -3460,6 +3474,7 @@ tu6_sysmem_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
    tu_cs_emit(cs, 0x0);
 
+   tu_sync_renderpass_cache<CHIP>(cmd);
    tu_emit_cache_flush_ccu<CHIP>(cmd, cs, TU_CMD_CCU_SYSMEM);
 
    tu_cs_emit_pkt7(cs, CP_SET_VISIBILITY_OVERRIDE, 1);
@@ -3689,6 +3704,7 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    cmd->device->autotune->init_renderpass(rp_ctx, false, tile_count);
 
    /* User flushes should always be executed on BR. */
+   tu_sync_renderpass_cache<CHIP>(cmd);
    tu_emit_cache_flush_ccu<CHIP>(cmd, cs, TU_CMD_CCU_GMEM);
 
    bool use_cb = false;
@@ -3706,6 +3722,7 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    /* tu_lrz_tiling_begin() can accumulate additional flushes. If that happens
     * CB should be disabled, so it's safe to just emit them here.
     */
+   tu_sync_renderpass_cache<CHIP>(cmd);
    tu_emit_cache_flush_ccu<CHIP>(cmd, cs, TU_CMD_CCU_GMEM);
 
    tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
