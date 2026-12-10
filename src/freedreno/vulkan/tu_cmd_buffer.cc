@@ -10168,6 +10168,9 @@ tu8_mesh_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
                               .d3d_vertex_ordering = !provoking_vtx_last).value;
    tu_cs_emit_regs(cs, PC_CNTL(CHIP, .dword = pc_cntl));
    tu_cs_emit_regs(cs, VPC_PC_CNTL(CHIP, .dword = pc_cntl));
+   /* Make the next draw emit its own PC_CNTL. */
+   BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
+              MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX);
 
    uint32_t view_mask = mesh->view_mask;
    unsigned views = util_last_bit(view_mask);
@@ -10404,13 +10407,13 @@ tu8_draw_mesh_tasks_indirect_count(struct tu_cmd_buffer *cmd, uint64_t iova,
    for (uint32_t i = 0; i < max_draw_count; i++) {
       u_foreach_bit (view, MAX2(view_mask, 1)) {
          /* Skips the view state and dispatch below when i >= count. */
+         tu_cs_reserve(cs, 7 + 1 + skip_dwords);
          tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
          tu_cs_emit_qw(cs, always_one.iova);
          tu_cs_emit_qw(cs, count_iova);
          tu_cs_emit(cs, i);
          tu_cs_emit(cs, 1);
 
-         tu_cs_reserve(cs, skip_dwords + 1);
          tu_cs_emit_pkt7(cs, CP_NOP, skip_dwords);
 
          tu8_emit_mesh_view_state<CHIP>(cs, view_mask, view, i);

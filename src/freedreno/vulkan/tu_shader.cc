@@ -4209,7 +4209,6 @@ tu_compile_shaders(struct tu_device *device,
    if (native_mesh) {
       const nir_lower_idiv_options idiv_options = {
          .allow_fp16 = true,
-         .fp32_udiv_correction = true,
       };
 
       if (nir[MESA_SHADER_TASK]) {

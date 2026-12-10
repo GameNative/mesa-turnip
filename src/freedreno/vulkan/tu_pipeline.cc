@@ -4347,6 +4347,10 @@ tu6_emit_rast(struct tu_cs *cs,
 
    enum a6xx_polygon_mode polygon_mode = tu6_polygon_mode(rs->polygon_mode);
 
+   /* Native mesh shaders with point output draw points. */
+   if (tu_shader_is_native_mesh(mesh) && mesh->aqe_layout.verts_per_prim == 1)
+      polygon_mode = POLYMODE6_POINTS;
+
    tu_cs_emit_regs(cs, VPC_RAST_CNTL(CHIP, polygon_mode));
 
    tu_cs_emit_regs(cs,
@@ -5410,8 +5414,10 @@ tu_pipeline_builder_build(struct tu_pipeline_builder *builder,
    for (unsigned i = 0; i < builder->num_libraries; i++)
       (*pipeline)->active_stages |= builder->libraries[i]->base.active_stages;
 
-   /* Compile and upload shaders unless a library has already done that. */
-   if ((*pipeline)->program.vs_state.size == 0) {
+   /* Compile and upload shaders unless a library has already done that.
+    * Native mesh pipelines have no vertex shader state.
+    */
+   if ((*pipeline)->program.config_state.size == 0) {
       tu_pipeline_builder_parse_layout(builder, *pipeline);
 
       result = tu_pipeline_builder_compile_shaders(builder, *pipeline);
