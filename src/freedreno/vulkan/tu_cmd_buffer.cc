@@ -9988,9 +9988,9 @@ tu_emit_mesh_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    uint64_t sysmem_base = tu_get_mesh_iova(cmd->device);
    uint64_t gmem_base = cmd->device->physical_device->gmem_base;
 
-   struct tu_mesh_buffer_layout *layout = &cmd->state.program.mesh_layout;
+   const struct tu_mesh_buffer_layout *layout = &cmd->state.program->mesh_layout;
 
-   tu_cs_emit_qw(cs, cmd->state.program.mesh_shader_descriptor);
+   tu_cs_emit_qw(cs, cmd->state.program->mesh_shader_descriptor);
    tu_cs_emit(cs, 0); /* PC_MESH_STEREO_RENDERING_CNTL */
    tu_cs_emit(cs, 0); /* unknown */
    tu_cs_emit(cs, layout->task_chunk_count);
