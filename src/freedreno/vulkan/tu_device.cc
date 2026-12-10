@@ -226,8 +226,8 @@ tu_choose_mesh_shader_mode(struct tu_physical_device *device)
          TU_MESH_SHADER_COMPUTE : TU_MESH_SHADER_NONE;
    }
 
-   /* KGSL does not reliably report whether the AQE is enabled, so only the
-    * DRM backends require the kernel to say so.
+   /* The DRM backends ask the kernel whether the AQE is enabled; on KGSL
+    * the GMEM size is the only requirement.
     */
    if (device->gmem_size >= 18 * 1024 * 1024 &&
        (is_kgsl(instance) || device->has_aqe))

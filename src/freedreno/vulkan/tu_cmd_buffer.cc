@@ -10080,8 +10080,8 @@ tu_emit_mesh_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    tu_cs_emit(cs, layout->mesh_count_size);
 }
 
-/* With multiview the hardware does not replicate mesh output to every view,
- * so each draw is dispatched once per view with only that view enabled.
+/* With multiview, each mesh draw is dispatched once per view with only that
+ * view enabled in the view mask.
  */
 template <chip CHIP>
 static void
@@ -10122,7 +10122,7 @@ tu_aqe_draw_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
    uint32_t view_mask = cmd->state.vk_mv.view_mask;
 
-   /* Restore the view mask of the bound program for the next draw. */
+   /* Put back the view mask of the render pass for the next draw. */
    if (view_mask) {
       tu_cs_emit_regs(cs, PC_STEREO_RENDERING_VIEWMASK(CHIP, view_mask));
       tu_cs_emit_regs(cs, VPC_STEREO_RENDERING_VIEWMASK(CHIP, view_mask));

@@ -3100,7 +3100,8 @@ tu6_emit_vs(struct tu_cs *cs,
       .views = multiview_views,
    ));
 
-   if (view_mask &&
+   /* Mesh draws set the view mask per dispatch, see tu_aqe_emit_view_state(). */
+   if (view_mask && !passthrough &&
        cs->device->physical_device->info->props.supports_multiview_mask) {
       tu_cs_emit_regs(cs, PC_STEREO_RENDERING_VIEWMASK(CHIP, view_mask));
    }
@@ -3112,7 +3113,8 @@ tu6_emit_vs(struct tu_cs *cs,
          .views = multiview_views,
       ));
 
-      tu_cs_emit_regs(cs, VPC_STEREO_RENDERING_VIEWMASK(CHIP, view_mask));
+      if (!passthrough)
+         tu_cs_emit_regs(cs, VPC_STEREO_RENDERING_VIEWMASK(CHIP, view_mask));
    }
 
    tu6_emit_vfd_dest<CHIP>(cs, vs);
@@ -3579,8 +3581,8 @@ tu_upload_shader(struct tu_device *dev,
       tu_cs_begin_sub_stream(&shader->cs, xs_size +
                              tu_xs_get_additional_cs_size_dwords(passthrough_vs), &sub_cs);
       TU_CALLX(dev, tu6_emit_variant)(
-         &sub_cs, MESA_SHADER_VERTEX, passthrough_vs, &pvtmem_config, 0, passthrough_vs_iova,
-         true);
+         &sub_cs, MESA_SHADER_VERTEX, passthrough_vs, &pvtmem_config,
+         shader->view_mask, passthrough_vs_iova, true);
       tu7_emit_passthrough_vs(&sub_cs, shader);
       shader->passthrough_vs_state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
    }

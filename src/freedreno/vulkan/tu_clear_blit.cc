@@ -3922,9 +3922,8 @@ copy_buffer(struct tu_cmd_buffer *cmd,
 }
 
 /* TU_FF7_CP_COPY and TU_FF7_CP_UPDATE move dword-aligned buffer copies and
- * small buffer updates from the 2D blitter to the CP on A8XX. The CP path
- * writes memory directly, so it avoids CCU flushes between back-to-back
- * small copies, which Final Fantasy VII Rebirth issues in large numbers.
+ * small buffer updates from the 2D blitter to the CP on A8XX, which writes
+ * memory directly. They are meant for Final Fantasy VII Rebirth.
  */
 DEBUG_GET_ONCE_BOOL_OPTION(tu_ff7_cp_copy, "TU_FF7_CP_COPY", false)
 DEBUG_GET_ONCE_BOOL_OPTION(tu_ff7_cp_update, "TU_FF7_CP_UPDATE", false)
