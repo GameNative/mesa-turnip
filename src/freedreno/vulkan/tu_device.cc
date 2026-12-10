@@ -635,7 +635,7 @@ tu_get_features(struct tu_physical_device *pdevice,
 
    /* VK_KHR_copy_memory_indirect */
    features->indirectMemoryCopy = true;
-   features->indirectMemoryToImageCopy = false;
+   features->indirectMemoryToImageCopy = true;
 
    /* VK_KHR_dynamic_rendering_local_read */
    features->dynamicRenderingLocalRead = true;

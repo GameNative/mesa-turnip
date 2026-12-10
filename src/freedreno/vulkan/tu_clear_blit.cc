@@ -9,6 +9,7 @@
 #include "tu_clear_blit.h"
 
 #include "nir/nir_builder.h"
+#include "nir/nir_format_convert.h"
 #include "util/format_r11g11b10f.h"
 #include "util/format_rgb9e5.h"
 #include "util/format_srgb.h"
@@ -1085,6 +1086,307 @@ build_clear_fs_shader(unsigned mrts)
    return b->shader;
 }
 
+/* vkCmdCopyMemoryToImageIndirectKHR: each draw copies one layer of one
+ * VkCopyMemoryToImageIndirectCommandKHR, read from GPU memory.
+ *
+ * VS and FS constants:
+ *   c0 = { command address lo, hi, layer, 0 }
+ *   c1 = { block width, block height, block size in bytes, decode kind }
+ * FS only:
+ *   c2 = { byte count, srgb, D24S8 stencil, 0 }
+ *   c3 = { channel 0..3 }, each (code << 16) | (size << 8) | shift
+ */
+enum tu_cmi_kind {
+   TU_CMI_KIND_UNORM8,
+   TU_CMI_KIND_Z16,
+   TU_CMI_KIND_Z32F,
+   TU_CMI_KIND_S8,
+   TU_CMI_KIND_U32,
+   TU_CMI_KIND_CHANNELS,
+   TU_CMI_KIND_R11G11B10F,
+};
+
+enum tu_cmi_channel_code {
+   TU_CMI_CHANNEL_ZERO,
+   TU_CMI_CHANNEL_ONE,
+   TU_CMI_CHANNEL_UNORM,
+   TU_CMI_CHANNEL_SNORM,
+   TU_CMI_CHANNEL_UINT,
+   TU_CMI_CHANNEL_SINT,
+   TU_CMI_CHANNEL_FLOAT16,
+   TU_CMI_CHANNEL_FLOAT32,
+};
+
+#define TU_CMI_CMD_SRC_OFFSET 0
+#define TU_CMI_CMD_ROW_LENGTH_OFFSET 8
+#define TU_CMI_CMD_IMAGE_OFFSET_OFFSET 32
+#define TU_CMI_CMD_IMAGE_EXTENT_OFFSET 44
+
+static nir_def *
+cmi_command_address(nir_builder *b)
+{
+   return nir_pack_64_2x32_split(b, load_const(b, 0, 1), load_const(b, 1, 1));
+}
+
+static nir_def *
+cmi_load_command(nir_builder *b, nir_def *cmd, unsigned offset)
+{
+   return nir_load_global(b, 2, 32, nir_iadd_imm(b, cmd, offset),
+                          .align_mul = 4);
+}
+
+static nir_shader *
+build_copy_memory_indirect_vs_shader(void)
+{
+   nir_builder _b =
+      nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
+                                     "copy memory to image indirect vs");
+   nir_builder *b = &_b;
+
+   nir_variable *out_pos =
+      nir_create_variable_with_location(b->shader, nir_var_shader_out,
+                                        VARYING_SLOT_POS, glsl_vec4_type());
+   nir_variable *out_coords =
+      nir_create_variable_with_location(b->shader, nir_var_shader_out,
+                                        VARYING_SLOT_VAR0, glsl_vec_type(2));
+
+   nir_def *cmd = cmi_command_address(b);
+   nir_def *block = load_const(b, 4, 2);
+   nir_def *offset = cmi_load_command(b, cmd, TU_CMI_CMD_IMAGE_OFFSET_OFFSET);
+   nir_def *extent = cmi_load_command(b, cmd, TU_CMI_CMD_IMAGE_EXTENT_OFFSET);
+
+   nir_def *start = nir_udiv(b, offset, block);
+   nir_def *size = nir_udiv(b, nir_iadd(b, extent, nir_iadd_imm(b, block, -1)),
+                            block);
+
+   nir_def *vertex1 = nir_i2b(b, nir_load_vertex_id(b));
+   nir_def *pos = nir_bcsel(b, vertex1, nir_iadd(b, start, size), start);
+   pos = nir_u2f32(b, pos);
+   nir_store_var(b, out_pos,
+                 nir_vec4(b, nir_channel(b, pos, 0), nir_channel(b, pos, 1),
+                          nir_imm_float(b, 0.0), nir_imm_float(b, 1.0)),
+                 0xf);
+
+   nir_def *coords = nir_bcsel(b, vertex1, size, nir_imm_ivec2(b, 0, 0));
+   nir_store_var(b, out_coords, nir_u2f32(b, coords), 0x3);
+
+   return b->shader;
+}
+
+/* Loads size (<= 32) bits at bit_offset from addr. */
+static nir_def *
+cmi_load_bits(nir_builder *b, nir_def *addr, nir_def *bit_offset,
+              nir_def *size)
+{
+   nir_def *byte_addr =
+      nir_iadd(b, addr, nir_u2u64(b, nir_ushr_imm(b, bit_offset, 3)));
+   nir_def *shift =
+      nir_iadd(b, nir_imul_imm(b, nir_u2u32(b, nir_iand_imm(b, byte_addr, 3)), 8),
+               nir_iand_imm(b, bit_offset, 7));
+   nir_def *dword_addr = nir_iand_imm(b, byte_addr, ~3ull);
+
+   nir_def *lo = nir_load_global(b, 1, 32, dword_addr, .align_mul = 4);
+   nir_def *hi;
+   nir_push_if(b, nir_ult_imm(b, nir_iadd(b, shift, size), 33));
+   {
+      hi = nir_imm_int(b, 0);
+   }
+   nir_push_else(b, NULL);
+   nir_def *hi_load = nir_load_global(b, 1, 32, nir_iadd_imm(b, dword_addr, 4),
+                                      .align_mul = 4);
+   nir_pop_if(b, NULL);
+   hi = nir_if_phi(b, hi, hi_load);
+
+   nir_def *mask = nir_bcsel(b, nir_uge_imm(b, size, 32), nir_imm_int(b, ~0),
+                             nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), size), -1));
+   nir_def *raw = nir_ushr(b, nir_pack_64_2x32_split(b, lo, hi), shift);
+   return nir_iand(b, nir_u2u32(b, raw), mask);
+}
+
+static nir_def *
+cmi_load_bits_imm(nir_builder *b, nir_def *addr, unsigned bit_offset,
+                  unsigned size)
+{
+   return cmi_load_bits(b, addr, nir_imm_int(b, bit_offset),
+                        nir_imm_int(b, size));
+}
+
+static nir_def *
+cmi_decode_channel(nir_builder *b, nir_def *addr, nir_def *chan, bool uint)
+{
+   nir_def *shift = nir_iand_imm(b, chan, 0xff);
+   nir_def *size = nir_ubitfield_extract_imm(b, chan, 8, 8);
+   nir_def *code = nir_ubitfield_extract_imm(b, chan, 16, 8);
+
+   nir_def *v = cmi_load_bits(b, addr, shift, size);
+   nir_def *mask = nir_bcsel(b, nir_uge_imm(b, size, 32), nir_imm_int(b, ~0),
+                             nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), size), -1));
+   nir_def *sext_shift = nir_isub(b, nir_imm_int(b, 32), size);
+   nir_def *sext = nir_ishr(b, nir_ishl(b, v, sext_shift), sext_shift);
+
+   nir_def *unorm = nir_fdiv(b, nir_u2f32(b, v), nir_u2f32(b, mask));
+   nir_def *snorm = nir_fmax(b, nir_fdiv(b, nir_i2f32(b, sext),
+                                         nir_i2f32(b, nir_ushr_imm(b, mask, 1))),
+                             nir_imm_float(b, -1.0));
+   nir_def *half = nir_channel(b, nir_unpack_half_2x16(b, v), 0);
+
+   nir_def *res = nir_imm_int(b, 0);
+   res = nir_bcsel(b, nir_ieq_imm(b, code, TU_CMI_CHANNEL_ONE),
+                   uint ? nir_imm_int(b, 1) : nir_imm_float(b, 1.0), res);
+   res = nir_bcsel(b, nir_ieq_imm(b, code, TU_CMI_CHANNEL_UNORM), unorm, res);
+   res = nir_bcsel(b, nir_ieq_imm(b, code, TU_CMI_CHANNEL_SNORM), snorm, res);
+   res = nir_bcsel(b, nir_ieq_imm(b, code, TU_CMI_CHANNEL_UINT), v, res);
+   res = nir_bcsel(b, nir_ieq_imm(b, code, TU_CMI_CHANNEL_SINT), sext, res);
+   res = nir_bcsel(b, nir_ieq_imm(b, code, TU_CMI_CHANNEL_FLOAT16), half, res);
+   res = nir_bcsel(b, nir_ieq_imm(b, code, TU_CMI_CHANNEL_FLOAT32), v, res);
+   return res;
+}
+
+static nir_def *
+cmi_decode_channels(nir_builder *b, nir_def *addr, bool uint)
+{
+   nir_def *chans = load_const(b, 12, 4);
+   nir_def *comps[4];
+   for (unsigned i = 0; i < 4; i++)
+      comps[i] = cmi_decode_channel(b, addr, nir_channel(b, chans, i), uint);
+   return nir_vec(b, comps, 4);
+}
+
+static nir_shader *
+build_copy_memory_indirect_fs_shader(bool uint)
+{
+   nir_builder _b =
+      nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
+                                     uint ? "copy memory to image indirect uint fs"
+                                          : "copy memory to image indirect fs");
+   nir_builder *b = &_b;
+
+   nir_variable *out_color =
+      nir_create_variable_with_location(b->shader, nir_var_shader_out,
+                                        FRAG_RESULT_DATA0, glsl_vec4_type());
+   nir_variable *in_coords =
+      nir_create_variable_with_location(b->shader, nir_var_shader_in,
+                                        VARYING_SLOT_VAR0, glsl_vec_type(2));
+   nir_variable *color =
+      nir_local_variable_create(b->impl, glsl_uvec4_type(), "color");
+
+   nir_def *cmd = cmi_command_address(b);
+   nir_def *layer = load_const(b, 2, 1);
+   nir_def *block = load_const(b, 4, 2);
+   nir_def *block_size = load_const(b, 6, 1);
+   nir_def *kind = load_const(b, 7, 1);
+
+   nir_def *pixel = nir_f2u32(b, nir_load_var(b, in_coords));
+   nir_def *src_lo_hi = cmi_load_command(b, cmd, TU_CMI_CMD_SRC_OFFSET);
+   nir_def *src = nir_pack_64_2x32_split(b, nir_channel(b, src_lo_hi, 0),
+                                         nir_channel(b, src_lo_hi, 1));
+   nir_def *row_image = cmi_load_command(b, cmd, TU_CMI_CMD_ROW_LENGTH_OFFSET);
+   nir_def *extent = cmi_load_command(b, cmd, TU_CMI_CMD_IMAGE_EXTENT_OFFSET);
+
+   /* rowLength and imageHeight of 0 mean tightly packed. */
+   nir_def *row_image_size =
+      nir_bcsel(b, nir_ieq_imm(b, row_image, 0), extent, row_image);
+   nir_def *blocks =
+      nir_udiv(b, nir_iadd(b, row_image_size, nir_iadd_imm(b, block, -1)),
+               block);
+   nir_def *row_pitch = nir_imul(b, nir_channel(b, blocks, 0), block_size);
+   nir_def *layer_pitch = nir_imul(b, nir_channel(b, blocks, 1), row_pitch);
+
+   nir_def *addr = src;
+   addr = nir_iadd(b, addr, nir_imul(b, nir_u2u64(b, layer),
+                                     nir_u2u64(b, layer_pitch)));
+   addr = nir_iadd(b, addr, nir_imul(b, nir_u2u64(b, nir_channel(b, pixel, 1)),
+                                     nir_u2u64(b, row_pitch)));
+   addr = nir_iadd(b, addr, nir_u2u64(b, nir_imul(b, nir_channel(b, pixel, 0),
+                                                  block_size)));
+
+   nir_def *zero = nir_imm_int(b, 0);
+
+   if (uint) {
+      nir_push_if(b, nir_ieq_imm(b, kind, TU_CMI_KIND_S8));
+      {
+         nir_store_var(b, color,
+                       nir_vec4(b, cmi_load_bits_imm(b, addr, 0, 8), zero,
+                                zero, zero), 0xf);
+      }
+      nir_push_else(b, NULL);
+      nir_push_if(b, nir_ieq_imm(b, kind, TU_CMI_KIND_CHANNELS));
+      {
+         nir_store_var(b, color, cmi_decode_channels(b, addr, true), 0xf);
+      }
+      nir_push_else(b, NULL);
+      {
+         nir_store_var(b, color,
+                       nir_vec4(b, cmi_load_bits_imm(b, addr, 0, 32), zero,
+                                zero, zero), 0xf);
+      }
+      nir_pop_if(b, NULL);
+      nir_pop_if(b, NULL);
+   } else {
+      nir_def *fzero = nir_imm_float(b, 0.0);
+
+      nir_push_if(b, nir_ieq_imm(b, kind, TU_CMI_KIND_UNORM8));
+      {
+         nir_def *misc = load_const(b, 8, 3);
+         nir_def *count = nir_channel(b, misc, 0);
+         /* Only read the texel's own bytes. */
+         nir_def *bytes = cmi_load_bits(b, addr, nir_imm_int(b, 0),
+                                        nir_imul_imm(b, count, 8));
+         nir_def *c[4];
+         for (unsigned i = 0; i < 4; i++) {
+            nir_def *byte = nir_ubitfield_extract_imm(b, bytes, 8 * i, 8);
+            c[i] = nir_fmul_imm(b, nir_u2f32(b, byte), 1.0 / 255.0);
+         }
+         nir_def *rgb = nir_vec(b, c, 3);
+         rgb = nir_bcsel(b, nir_ine_imm(b, nir_channel(b, misc, 1), 0),
+                         nir_format_srgb_to_linear(b, rgb), rgb);
+         nir_def *res = nir_vec4(b, nir_channel(b, rgb, 0),
+                                 nir_channel(b, rgb, 1),
+                                 nir_channel(b, rgb, 2), c[3]);
+         /* D24S8 stencil goes in the last byte. */
+         res = nir_bcsel(b, nir_ine_imm(b, nir_channel(b, misc, 2), 0),
+                         nir_vec4(b, fzero, fzero, fzero, c[0]), res);
+         nir_store_var(b, color, res, 0xf);
+      }
+      nir_push_else(b, NULL);
+      nir_push_if(b, nir_ieq_imm(b, kind, TU_CMI_KIND_Z16));
+      {
+         nir_def *d = nir_fmul_imm(b, nir_u2f32(b, cmi_load_bits_imm(b, addr, 0, 16)),
+                                   1.0 / 65535.0);
+         nir_store_var(b, color, nir_vec4(b, d, fzero, fzero, fzero), 0xf);
+      }
+      nir_push_else(b, NULL);
+      nir_push_if(b, nir_ieq_imm(b, kind, TU_CMI_KIND_R11G11B10F));
+      {
+         nir_def *rgb =
+            nir_format_unpack_11f11f10f(b, cmi_load_bits_imm(b, addr, 0, 32));
+         nir_store_var(b, color,
+                       nir_vec4(b, nir_channel(b, rgb, 0), nir_channel(b, rgb, 1),
+                                nir_channel(b, rgb, 2), nir_imm_float(b, 1.0)),
+                       0xf);
+      }
+      nir_push_else(b, NULL);
+      nir_push_if(b, nir_ieq_imm(b, kind, TU_CMI_KIND_CHANNELS));
+      {
+         nir_store_var(b, color, cmi_decode_channels(b, addr, false), 0xf);
+      }
+      nir_push_else(b, NULL);
+      {
+         /* Z32F: the bits are the float. */
+         nir_store_var(b, color,
+                       nir_vec4(b, cmi_load_bits_imm(b, addr, 0, 32), zero,
+                                zero, zero), 0xf);
+      }
+      nir_pop_if(b, NULL);
+      nir_pop_if(b, NULL);
+      nir_pop_if(b, NULL);
+      nir_pop_if(b, NULL);
+   }
+
+   nir_store_var(b, out_color, nir_load_var(b, color), 0xf);
+   return b->shader;
+}
+
 static void
 compile_shader(struct tu_device *dev, struct nir_shader *nir,
                unsigned consts, unsigned *offset, enum global_shader idx)
@@ -1151,6 +1453,15 @@ tu_init_clear_blit_shaders(struct tu_device *dev)
       compile_shader(dev, build_clear_fs_shader(num_rts), num_rts, &offset,
                      static_cast<enum global_shader>(GLOBAL_SH_FS_CLEAR0 + num_rts));
    }
+
+   if (dev->vk.enabled_features.indirectMemoryToImageCopy) {
+      compile_shader(dev, build_copy_memory_indirect_vs_shader(), 2, &offset,
+                     GLOBAL_SH_VS_COPY_MEMORY_INDIRECT);
+      compile_shader(dev, build_copy_memory_indirect_fs_shader(false), 4,
+                     &offset, GLOBAL_SH_FS_COPY_MEMORY_INDIRECT);
+      compile_shader(dev, build_copy_memory_indirect_fs_shader(true), 4,
+                     &offset, GLOBAL_SH_FS_COPY_MEMORY_INDIRECT_UINT);
+   }
 }
 
 void
@@ -1167,6 +1478,8 @@ enum r3d_type {
    R3D_BLIT,
    R3D_MULTI_BLIT,
    R3D_COPY_HALF,
+   R3D_COPY_MEMORY_INDIRECT,
+   R3D_COPY_MEMORY_INDIRECT_UINT,
 };
 
 template <chip CHIP>
@@ -1175,8 +1488,11 @@ r3d_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs, enum r3d_type type,
            uint32_t rts_mask, bool z_scale, VkSampleCountFlagBits src_samples,
            VkSampleCountFlagBits dst_samples, bool swap_coords = false)
 {
+   bool copy_memory_indirect = type == R3D_COPY_MEMORY_INDIRECT ||
+                               type == R3D_COPY_MEMORY_INDIRECT_UINT;
    enum global_shader vs_id =
       type == R3D_CLEAR ? GLOBAL_SH_VS_CLEAR :
+      copy_memory_indirect ? GLOBAL_SH_VS_COPY_MEMORY_INDIRECT :
       (type == R3D_MULTI_BLIT ? GLOBAL_SH_VS_MULTI_BLIT : GLOBAL_SH_VS_BLIT);
 
    struct ir3_shader_variant *vs = cmd->device->global_shader_variants[vs_id];
@@ -1202,6 +1518,10 @@ r3d_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs, enum r3d_type type,
    unsigned num_rts = util_bitcount(rts_mask);
    if (type == R3D_CLEAR)
       fs_id = static_cast<enum global_shader>(GLOBAL_SH_FS_CLEAR0 + num_rts);
+   else if (type == R3D_COPY_MEMORY_INDIRECT)
+      fs_id = GLOBAL_SH_FS_COPY_MEMORY_INDIRECT;
+   else if (type == R3D_COPY_MEMORY_INDIRECT_UINT)
+      fs_id = GLOBAL_SH_FS_COPY_MEMORY_INDIRECT_UINT;
 
    struct ir3_shader_variant *fs = cmd->device->global_shader_variants[fs_id];
    uint64_t fs_iova = cmd->device->global_shader_va[fs_id];
@@ -1880,6 +2200,8 @@ enum r3d_blit_param {
    R3D_OUTSIDE_PASS = 1 << 4,
    R3D_OVERLAPPING = 1 << 5,
    R3D_SWAP_COORDS = 1 << 6,
+   R3D_COPY_MEMORY_INDIRECT_FLOAT = 1 << 7,
+   R3D_COPY_MEMORY_INDIRECT_INT = 1 << 8,
 };
 
 /*
@@ -1968,6 +2290,10 @@ r3d_setup(struct tu_cmd_buffer *cmd,
    enum r3d_type type;
    if (clear) {
       type = R3D_CLEAR;
+   } else if (blit_param & R3D_COPY_MEMORY_INDIRECT_FLOAT) {
+      type = R3D_COPY_MEMORY_INDIRECT;
+   } else if (blit_param & R3D_COPY_MEMORY_INDIRECT_INT) {
+      type = R3D_COPY_MEMORY_INDIRECT_UINT;
    } else if ((blit_param & R3D_COPY) && util_format_is_float16(src_format) &&
               dst_samples != VK_SAMPLE_COUNT_1_BIT) {
       /* Avoid canonicalizing NaNs in copies by using the special half-float
@@ -3083,6 +3409,177 @@ tu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    trace_end_copy_buffer_to_image(&cmd->trace, &cmd->cs);
 }
 TU_GENX(tu_CmdCopyBufferToImage2);
+
+struct tu_cmi_format_info {
+   enum tu_cmi_kind kind;
+   uint32_t count;
+   bool is_integer;
+   bool srgb;
+   bool d24_stencil;
+   uint32_t chan[4];
+};
+
+static struct tu_cmi_format_info
+tu_cmi_get_format_info(enum pipe_format src_format,
+                       enum pipe_format dst_format,
+                       VkImageAspectFlags aspect)
+{
+   const struct util_format_description *desc =
+      util_format_description(src_format);
+   struct tu_cmi_format_info info = {};
+
+   if (dst_format == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
+       dst_format == PIPE_FORMAT_Z24_UNORM_S8_UINT_AS_R8G8B8A8 ||
+       dst_format == PIPE_FORMAT_Z24X8_UNORM) {
+      info.kind = TU_CMI_KIND_UNORM8;
+      if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) {
+         info.count = 1;
+         info.d24_stencil = true;
+      } else {
+         info.count = 4;
+      }
+      return info;
+   }
+
+   switch (src_format) {
+   case PIPE_FORMAT_S8_UINT:
+      info.kind = TU_CMI_KIND_S8;
+      info.is_integer = true;
+      return info;
+   case PIPE_FORMAT_Z16_UNORM:
+      info.kind = TU_CMI_KIND_Z16;
+      return info;
+   case PIPE_FORMAT_Z32_FLOAT:
+      info.kind = TU_CMI_KIND_Z32F;
+      return info;
+   case PIPE_FORMAT_R32_UINT:
+      info.kind = TU_CMI_KIND_U32;
+      info.is_integer = true;
+      return info;
+   case PIPE_FORMAT_R8_UNORM:
+   case PIPE_FORMAT_R8_SRGB:
+   case PIPE_FORMAT_R8G8_UNORM:
+   case PIPE_FORMAT_R8G8_SRGB:
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_R8G8B8A8_SRGB:
+      info.kind = TU_CMI_KIND_UNORM8;
+      info.count = desc->nr_channels;
+      info.srgb = desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB;
+      return info;
+   case PIPE_FORMAT_R11G11B10_FLOAT:
+      info.kind = TU_CMI_KIND_R11G11B10F;
+      info.count = 3;
+      return info;
+   default:
+      break;
+   }
+
+   info.kind = TU_CMI_KIND_CHANNELS;
+   info.count = desc->nr_channels;
+   info.is_integer = util_format_is_pure_integer(src_format);
+
+   for (unsigned c = 0; c < 4; c++) {
+      unsigned swiz = desc->swizzle[c];
+      enum tu_cmi_channel_code code;
+      unsigned shift = 0, size = 0;
+
+      if (swiz == PIPE_SWIZZLE_0 || swiz >= PIPE_SWIZZLE_NONE) {
+         code = TU_CMI_CHANNEL_ZERO;
+      } else if (swiz == PIPE_SWIZZLE_1) {
+         code = TU_CMI_CHANNEL_ONE;
+      } else {
+         const struct util_format_channel_description *ch = &desc->channel[swiz];
+         shift = ch->shift;
+         size = ch->size;
+         if (ch->type == UTIL_FORMAT_TYPE_FLOAT)
+            code = size == 16 ? TU_CMI_CHANNEL_FLOAT16 : TU_CMI_CHANNEL_FLOAT32;
+         else if (ch->normalized)
+            code = ch->type == UTIL_FORMAT_TYPE_SIGNED ? TU_CMI_CHANNEL_SNORM
+                                                       : TU_CMI_CHANNEL_UNORM;
+         else
+            code = ch->type == UTIL_FORMAT_TYPE_SIGNED ? TU_CMI_CHANNEL_SINT
+                                                       : TU_CMI_CHANNEL_UINT;
+      }
+
+      info.chan[c] = (code << 16) | (size << 8) | shift;
+   }
+
+   return info;
+}
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdCopyMemoryToImageIndirectKHR(
+   VkCommandBuffer commandBuffer,
+   const VkCopyMemoryToImageIndirectInfoKHR *pCopyMemoryToImageIndirectInfo)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   const VkCopyMemoryToImageIndirectInfoKHR *info =
+      pCopyMemoryToImageIndirectInfo;
+   VK_FROM_HANDLE(tu_image, dst_image, info->dstImage);
+   struct tu_cs *cs = &cmd->cs;
+
+   for (uint32_t i = 0; i < info->copyCount; i++) {
+      const VkImageSubresourceLayers *subres = &info->pImageSubresources[i];
+      enum pipe_format dst_format =
+         copy_format(dst_image->vk.format, subres->aspectMask);
+      enum pipe_format src_format = dst_format;
+
+      if (dst_image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
+          subres->aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT)
+         src_format = PIPE_FORMAT_S8_UINT;
+
+      const struct tu_cmi_format_info fmt_info =
+         tu_cmi_get_format_info(src_format, dst_format, subres->aspectMask);
+
+      uint32_t layers = vk_image_subresource_layer_count(&dst_image->vk, subres);
+      uint64_t cmd_va = info->copyAddressRange.address +
+                        i * info->copyAddressRange.stride;
+
+      unsigned blit_param = fmt_info.is_integer ? R3D_COPY_MEMORY_INDIRECT_INT
+                                                : R3D_COPY_MEMORY_INDIRECT_FLOAT;
+      r3d_setup<CHIP>(cmd, cs, src_format, dst_format, subres->aspectMask,
+                      blit_param, false, dst_image->layout[0].ubwc,
+                      VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
+
+      struct fdl6_view dst;
+      tu_image_view_copy_blit<CHIP>(&dst, dst_image, dst_format, subres, 0, false);
+
+      for (uint32_t layer = 0; layer < layers; layer++) {
+         const uint32_t vs_consts[8] = {
+            (uint32_t) cmd_va,
+            (uint32_t) (cmd_va >> 32),
+            layer,
+            0,
+            util_format_get_blockwidth(src_format),
+            util_format_get_blockheight(src_format),
+            util_format_get_blocksize(src_format),
+            fmt_info.kind,
+         };
+         uint32_t fs_consts[16];
+         memcpy(fs_consts, vs_consts, sizeof(vs_consts));
+         fs_consts[8] = fmt_info.count;
+         fs_consts[9] = fmt_info.srgb;
+         fs_consts[10] = fmt_info.d24_stencil;
+         fs_consts[11] = 0;
+         memcpy(&fs_consts[12], fmt_info.chan, sizeof(fmt_info.chan));
+
+         tu6_emit_blit_consts_load(cmd, cs, CP_LOAD_STATE6_GEOM,
+                                   SB6_VS_SHADER, 0, vs_consts, 2);
+         tu6_emit_blit_consts_load(cmd, cs, CP_LOAD_STATE6_FRAG,
+                                   SB6_FS_SHADER, 0, fs_consts, 4);
+
+         r3d_dst<CHIP>(cs, &dst, layer, src_format);
+         r3d_run(cmd, cs);
+      }
+
+      r3d_teardown<CHIP>(cmd, cs);
+   }
+
+   if (dst_image->lrz_layout.lrz_total_size)
+      tu_disable_lrz<CHIP>(cmd, cs, dst_image);
+}
+TU_GENX(tu_CmdCopyMemoryToImageIndirectKHR);
 
 static void
 tu_copy_memory_to_image(struct tu_device *device,
