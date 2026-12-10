@@ -890,6 +890,17 @@ void tu_dispatch_unaligned(VkCommandBuffer commandBuffer,
 void tu_dispatch_unaligned_indirect(VkCommandBuffer commandBuffer,
                                     VkDeviceAddress size_addr);
 
+struct tu_saved_compute_state {
+   uint32_t push_constants[MAX_PUSH_CONSTANTS_SIZE / 4];
+   struct tu_shader *compute_shader;
+};
+
+void tu_save_compute_state(struct tu_cmd_buffer *cmd,
+                           struct tu_saved_compute_state *state);
+
+void tu_restore_compute_state(struct tu_cmd_buffer *cmd,
+                              struct tu_saved_compute_state *state);
+
 void tu_write_buffer_cp(VkCommandBuffer commandBuffer,
                         VkDeviceAddress addr,
                         void *data, uint32_t size);
