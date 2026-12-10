@@ -423,6 +423,10 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
          return;
       } else {
          descriptor[1] |= A8XX_TEX_MEMOBJ_1_DEPTH(depth);
+         descriptor[5] |= COND(args->astc_decode_mode == FDL_ASTC_DECODE_E5B9G9R9,
+                               A8XX_TEX_MEMOBJ_5_ASTC_DECODE_E5B9G9R9) |
+                          COND(args->astc_decode_mode == FDL_ASTC_DECODE_UNORM8,
+                               A8XX_TEX_MEMOBJ_5_ASTC_DECODE_UNORM8);
          descriptor[6] |= A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET(layout->pitchalign - 6);
          if (args->filter_width) {
             descriptor[5] |= A8XX_TEX_MEMOBJ_5_FILTER_SIZE_X(args->filter_width) |
