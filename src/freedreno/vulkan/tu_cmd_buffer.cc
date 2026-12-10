@@ -10106,6 +10106,18 @@ tu_aqe_view_state_dwords(bool multiview)
 
 template <chip CHIP>
 static void
+tu_aqe_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   /* The mesh varyings are placed at the start of GMEM, where tiles would
+    * be stored, so render passes with mesh draws are rendered in sysmem.
+    */
+   cmd->state.rp.has_mesh = true;
+
+   tu6_draw_common<CHIP>(cmd, cs, false, 0);
+}
+
+template <chip CHIP>
+static void
 tu_aqe_draw_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
    uint32_t view_mask = cmd->state.vk_mv.view_mask;
@@ -10131,7 +10143,7 @@ tu_aqe_draw_mesh_tasks(
    struct tu_cs *cs = &cmd->draw_cs;
    uint32_t view_mask = cmd->state.vk_mv.view_mask;
 
-   tu6_draw_common<CHIP>(cmd, cs, false, 0);
+   tu_aqe_draw_begin<CHIP>(cmd, cs);
 
    u_foreach_bit (view, MAX2(view_mask, 1)) {
       tu_aqe_emit_view_state<CHIP>(cs, view_mask, view, 0);
@@ -10161,7 +10173,7 @@ tu_aqe_draw_mesh_tasks_indirect(
    struct tu_cs *cs = &cmd->draw_cs;
    uint32_t view_mask = cmd->state.vk_mv.view_mask;
 
-   tu6_draw_common<CHIP>(cmd, cs, false, 0);
+   tu_aqe_draw_begin<CHIP>(cmd, cs);
 
    uint64_t iova = buf->vk.device_address + offset;
 
@@ -10198,7 +10210,7 @@ tu_aqe_draw_mesh_tasks_indirect_count(
    unsigned views = util_bitcount(MAX2(view_mask, 1));
    unsigned draw_dwords = views * (tu_aqe_view_state_dwords(view_mask) + 31);
 
-   tu6_draw_common<CHIP>(cmd, cs, false, 0);
+   tu_aqe_draw_begin<CHIP>(cmd, cs);
 
    uint64_t iova = buf->vk.device_address + offset;
    uint64_t count_iova = count_buf->vk.device_address + countBufferOffset;
