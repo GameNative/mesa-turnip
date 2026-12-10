@@ -137,8 +137,7 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
    /* Task and mesh shaders compile differently for each mesh shader path,
     * so cached shaders must not be shared between them.
     */
-   static const char mesh_layout_salt[] =
-      "tu-mesh-layout-cache-v1-routing-fix-r1-shuffle-r1-bytewrap-r1-retained-blob-v1";
+   static const char mesh_layout_salt[] = "tu-mesh-v1";
    _mesa_blake3_update(&ctx, mesh_layout_salt, strlen(mesh_layout_salt));
    _mesa_blake3_update(&ctx, &device->mesh_shader_mode,
                        sizeof(device->mesh_shader_mode));
