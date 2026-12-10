@@ -55,6 +55,10 @@ struct tu_subpass
    uint32_t unresolve_count;
    bool resolve_depth_stencil;
 
+   /* Resolve modes of the depth/stencil resolve attachment. */
+   VkResolveModeFlagBits depth_resolve_mode;
+   VkResolveModeFlagBits stencil_resolve_mode;
+
    bool legacy_dithering_enabled;
 
    bool feedback_loop_color;
@@ -123,12 +127,15 @@ struct tu_render_pass_attachment
    bool gmem;
    int32_t gmem_offset[TU_GMEM_LAYOUT_COUNT];
    bool will_be_resolved;
+   bool resolve_apply_transfer_function;
    /* for D32S8 separate stencil: */
    bool load_stencil;
    bool store_stencil;
 
    bool cond_load_allowed;
    bool cond_store_allowed;
+
+   VkImageAspectFlags assume_input_attachment_feedback;
 
    int32_t gmem_offset_stencil[TU_GMEM_LAYOUT_COUNT];
 

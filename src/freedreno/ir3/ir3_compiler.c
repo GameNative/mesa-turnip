@@ -40,6 +40,8 @@ static const struct debug_named_value shader_debug_options[] = {
    {"noaliasrt",  IR3_DBG_NOALIASRT,  "Don't use alias.rt"},
    {"asmroundtrip", IR3_DBG_ASM_ROUNDTRIP, "Disassemble, reassemble and compare every shader"},
    {"thread64",   IR3_DBG_THREAD64,   "Prefer 64-thread wave size (when available)"},
+   {"mesh",       IR3_DBG_SHADER_MESH, "Print shader disasm for mesh shaders"},
+   {"task",       IR3_DBG_SHADER_TASK, "Print shader disasm for task shaders"},
 #if MESA_DEBUG
    /* MESA_DEBUG-only options: */
    {"schedmsgs",  IR3_DBG_SCHEDMSGS,  "Enable scheduler debug messages"},
@@ -378,7 +380,7 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
       compiler->levels_add_one = false;
       compiler->unminify_coords = false;
       compiler->txf_ms_with_isam = false;
-      compiler->array_index_add_half = true;
+      compiler->array_index_add_half = !dev_info->props.has_array_index_rounding;
       compiler->instr_align = 16;
       compiler->const_upload_unit = 4;
    } else {

@@ -331,6 +331,15 @@ lower_load_push_constant(struct tu_device *dev,
    nir_def_replace(&instr->def, load);
 }
 
+/* Task and mesh shaders share the same non-bindless UBO space. In order to make sure that they don't step on each
+ * other, we have to make sure that the indices for driver UBOs don't overlap. Currently these are:
+ * - driver params
+ * - bindless base addresses
+ * - inline uniform base addresses
+ * - dynamic descriptor offsets
+ * We reserve these 4 indices for the mesh shader when compiling the task shader.
+ */
+
 static void
 lower_vulkan_resource_index(struct tu_device *dev, nir_builder *b,
                             nir_intrinsic_instr *instr,
@@ -1261,7 +1270,8 @@ lower_inline_ubo(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data)
       params->dev->physical_device->info->props.load_inline_uniforms_via_preamble_ldgk;
 
    for (unsigned i = 0; i < const_state->num_inline_ubos; i++) {
-      if (const_state->ubos[i].base == binding.desc_set &&
+      if (!const_state->ubos[i].mesh_ring &&
+          const_state->ubos[i].base == binding.desc_set &&
           const_state->ubos[i].offset == binding_layout->offset) {
          range = const_state->ubos[i].size_vec4 * 16;
          if (use_ldg_k) {
@@ -1312,6 +1322,46 @@ lower_inline_ubo(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data)
    }
 
    nir_def_replace(&intrin->def, val);
+   return true;
+}
+
+static bool
+shader_uses_mesh_ring(nir_shader *shader)
+{
+   nir_foreach_function_impl (impl, shader) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_mesh_ring_ir3)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+lower_mesh_ring(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data)
+{
+   if (intrin->intrinsic != nir_intrinsic_load_mesh_ring_ir3)
+      return false;
+
+   struct lower_instr_params *params = (struct lower_instr_params *) cb_data;
+   struct tu_const_state *const_state = &params->shader->const_state;
+   unsigned i = const_state->num_inline_ubos - 1;
+   assert(const_state->ubos[i].mesh_ring);
+
+   b->cursor = nir_before_instr(&intrin->instr);
+   nir_def *addr;
+   if (params->dev->physical_device->info->props.load_inline_uniforms_via_preamble_ldgk) {
+      addr = ir3_load_driver_ubo(b, 2, &const_state->inline_uniforms_ubo, i * 2);
+   } else {
+      addr = nir_load_const_ir3(b, 2, 32, nir_imm_int(b, 0),
+                                .base = const_state->ubos[i].const_offset_vec4 * 4);
+   }
+
+   nir_def_replace(&intrin->def, addr);
    return true;
 }
 
@@ -1530,6 +1580,18 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
                               shader->info.stage);
    }
 
+   /* The AQE loads its parameters to c0-c8 of the task and mesh shaders.
+    * They are also kept free in fragment shaders linked to a mesh shader.
+    */
+   if (shader->info.stage == MESA_SHADER_MESH ||
+       shader->info.stage == MESA_SHADER_TASK ||
+       (shader->info.stage == MESA_SHADER_FRAGMENT && ir3_key->mesh_inlocs)) {
+      const_allocs->max_const_offset_vec4 =
+         MAX2(const_allocs->max_const_offset_vec4, TU_MESH_AQE_CONST_VEC4);
+   }
+
+   bool progress = false;
+
    struct tu_const_state *const_state = &tu_shader->const_state;
    const_state->push_consts = (struct tu_push_constant_range) {
       .lo_dwords = 0,
@@ -1652,6 +1714,20 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
       }
    }
 
+   if (shader_uses_mesh_ring(shader)) {
+      const_state->ubos[const_state->num_inline_ubos++] =
+         (struct tu_inline_ubo) {
+            .push_address = !use_ldg_k,
+            .mesh_ring = true,
+            .const_offset_vec4 =
+               const_allocs->max_const_offset_vec4 + ldgk_consts,
+            .size_vec4 = 1,
+         };
+
+      if (!use_ldg_k)
+         ldgk_consts += align(1, dev->compiler->const_upload_unit);
+   }
+
    ir3_const_alloc(const_allocs, IR3_CONST_ALLOC_INLINE_UNIFORM_ADDRS, ldgk_consts, 1);
 
    if (dev->physical_device->compiler_options.enable_ssbo_emulation ||
@@ -1682,11 +1758,13 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
       .const_allocs = const_allocs,
    };
 
-   bool progress = false;
    if (const_state->num_inline_ubos) {
       progress |= nir_shader_intrinsics_pass(shader, lower_inline_ubo,
                                                nir_metadata_none,
                                                &params);
+      progress |= nir_shader_intrinsics_pass(shader, lower_mesh_ring,
+                                             nir_metadata_control_flow,
+                                             &params);
    }
 
    progress |= nir_shader_instructions_pass(shader,
@@ -2109,6 +2187,14 @@ shared_type_info(const struct glsl_type *type, unsigned *size, unsigned *align)
    *align = comp_size;
 }
 
+static void
+task_payload_type_info(const struct glsl_type *type, unsigned *size,
+                       unsigned *align)
+{
+   *size = glsl_get_std430_size(type, false);
+   *align = glsl_get_std430_base_alignment(type, false);
+}
+
 static uint32_t
 tu_xs_get_immediates_packet_size_dwords(const struct ir3_shader_variant *xs)
 {
@@ -2302,6 +2388,14 @@ tu6_emit_xs(struct tu_crb &crb,
       crb.add(A6XX_SP_PS_PVT_MEM_STACK_OFFSET(.offset = pvtmem->per_sp_size));
       if (CHIP >= A7XX)
          crb.add(SP_PS_VGS_CNTL(A7XX, 0));
+      if (CHIP >= A8XX) {
+         crb.add(SP_PS_HYSTERESIS(CHIP,
+            .dword = 0x100 |
+                     COND(xs->per_vertex_inputs,
+                          A8XX_SP_PS_HYSTERESIS_PER_VERTEX) |
+                     COND(xs->per_vertex_inputs || xs->bary_coord,
+                          A8XX_SP_PS_HYSTERESIS_BARYCOORD)));
+      }
 
       break;
 
@@ -2446,16 +2540,25 @@ tu6_emit_xs_constants(
 template <chip CHIP>
 static void
 tu6_emit_cs_config(struct tu_cs *cs,
+                   mesa_shader_stage stage,
                    const struct ir3_shader_variant *v,
                    const struct tu_pvtmem_config *pvtmem,
                    uint64_t binary_iova)
 {
    bool shared_consts_enable =
       ir3_const_state(v)->push_consts_type == IR3_PUSH_CONSTS_SHARED;
+   bool is_mesh_task = stage == MESA_SHADER_MESH || stage == MESA_SHADER_TASK;
 
    with_crb (cs) {
       /* A6XX: SP_UPDATE_CNTL must happen before HLSQ_SHARED_CONSTS(), see tu6_emit_program_config */
-      crb.add(SP_UPDATE_CNTL(CHIP, .cs_state = true, .cs_uav = true,
+      /* With mesh and task shaders, the AQE emits a direct CP_LOAD_STATE6 packet after this IB. From observation, it
+       * seems that SP_UPDATE_CNTL::FS_STATE can invalidate CP_LOAD_STATE6, so we need to invalidate gfx state here,
+       * before the CP_LOAD_STATE6 executes, instead of in the draw state as per usual.
+       */
+      crb.add(SP_UPDATE_CNTL(CHIP, .vs_state = is_mesh_task, .hs_state = is_mesh_task,
+                             .ds_state = is_mesh_task, .gs_state = is_mesh_task,
+                             .fs_state = is_mesh_task,
+                             .cs_state = true, .cs_uav = true, .gfx_uav = is_mesh_task,
                              .cs_shared_const = CHIP == A6XX));
 
       tu6_emit_shared_consts_enable<CHIP>(crb, shared_consts_enable);
@@ -2467,6 +2570,11 @@ tu6_emit_cs_config(struct tu_cs *cs,
    tu_crb crb = cs->crb(0);
 
    uint32_t shared_size = MAX2((static_cast<int>(v->shared_size) - 1) / 1024, 1);
+   /* Mesh and task shaders keep their outputs in shared memory too, which
+    * can go past the 32 KiB the field encodes.
+    */
+   if (is_mesh_task)
+      shared_size = MIN2(shared_size, 31);
    enum a6xx_const_ram_mode mode =
       v->constlen > 256 ? CONSTLEN_512 :
       (v->constlen > 192 ? CONSTLEN_256 :
@@ -2513,8 +2621,6 @@ tu6_emit_cs_config(struct tu_cs *cs,
                                   .threadsize = thrsz));
       }
    } else {
-      crb.add(SP_PS_WAVE_CNTL(CHIP, .threadsize = THREAD64));
-
       crb.add(A6XX_SP_CS_WIE_CNTL_0(.wgidconstid = work_group_id,
                                     .wgsizeconstid = regid(63, 0),
                                     .wgoffsetconstid = regid(63, 0),
@@ -2527,6 +2633,16 @@ tu6_emit_cs_config(struct tu_cs *cs,
                                  : WORKITEMRASTORDER_TILED));
 
       crb.add(SP_CS_HYSTERESIS(CHIP, 0)); // Sometimes is 0x08000000
+
+      /* Normally we set SP_CS_NDRANGE_0 at dispatch time with the other registers, as that is more efficient. But for
+       * mesh/task the AQE expects us to set it ourselves.
+       */
+      if (is_mesh_task) {
+         crb.add(SP_CS_NDRANGE_0(CHIP, .kerneldim = 3,
+                                 .localsizex = v->local_size[0] - 1,
+                                 .localsizey = v->local_size[1] - 1,
+                                 .localsizez = v->local_size[2] - 1));
+      }
    }
 }
 
@@ -2601,6 +2717,34 @@ tu6_tex_opc_to_prefetch_cmd(opc_t tex_opc)
    default:
       UNREACHABLE("Unknown tex opc for prefeth cmd");
    }
+}
+
+/* Number of registers the hardware fills with fragment system values. */
+uint32_t
+tu_fs_sysval_regs(const struct ir3_shader_variant *fs)
+{
+   uint32_t sysval_regs = 0;
+
+   for (unsigned i = 0; i < IJ_COUNT; i++) {
+      uint32_t ij_regid = ir3_find_sysval_regid(
+         fs, (gl_system_value) (SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL + i));
+      if (VALIDREG(ij_regid))
+         sysval_regs += i == IJ_PERSP_CENTER_RHW ? 1 : 2;
+   }
+
+   for (gl_system_value sysval : { SYSTEM_VALUE_FRONT_FACE,
+                                   SYSTEM_VALUE_SAMPLE_ID,
+                                   SYSTEM_VALUE_SAMPLE_MASK_IN,
+                                   SYSTEM_VALUE_FRAG_SHADING_RATE }) {
+      if (VALIDREG(ir3_find_sysval_regid(fs, sysval)))
+         sysval_regs += 1;
+   }
+
+   /* gl_FragCoord.xy and .zw */
+   if (VALIDREG(ir3_find_sysval_regid(fs, SYSTEM_VALUE_FRAG_COORD)))
+      sysval_regs += 4;
+
+   return sysval_regs;
 }
 
 template <chip CHIP>
@@ -2683,29 +2827,8 @@ tu6_emit_fs_inputs(struct tu_cs *cs, const struct ir3_shader_variant *fs)
    }
 
    if (CHIP >= A7XX) {
-      uint32_t sysval_regs = 0;
-      for (unsigned i = 0; i < ARRAY_SIZE(ij_regid); i++) {
-         if (VALIDREG(ij_regid[i])) {
-            if (i == IJ_PERSP_CENTER_RHW)
-               sysval_regs += 1;
-            else
-               sysval_regs += 2;
-         }
-      }
-
-      for (uint32_t sysval : { face_regid, samp_id_regid, smask_in_regid,
-                               shading_rate_regid }) {
-         if (VALIDREG(sysval))
-            sysval_regs += 1;
-      }
-
-      for (uint32_t sysval : { coord_regid, zwcoord_regid }) {
-         if (VALIDREG(sysval))
-            sysval_regs += 2;
-      }
-
       tu_cs_emit_regs(cs, SP_PS_CNTL_1(CHIP,
-         .sysval_regs_count = sysval_regs,
+         .sysval_regs_count = tu_fs_sysval_regs(fs),
          .defer_wave_alloc_dis = true,
          .evict_buf_mode = 1,
          .wave_pair_mode = fs->compiler->info->props.has_fs_wave_pair_mode
@@ -2792,24 +2915,18 @@ tu6_emit_fs_inputs(struct tu_cs *cs, const struct ir3_shader_variant *fs)
       }
    }
 
+   if (CHIP >= A8XX && fs->bary_coord) {
+      for (unsigned j = 0; j < 3; j++) {
+         unsigned comploc = fs->bary_coord_inloc + j;
+         varmask[comploc / 32] |= 1 << (comploc % 32);
+      }
+   }
+
    tu_cs_emit_regs(
       cs, VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(CHIP, 0, .dword = ~varmask[0]),
       VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(CHIP, 1, .dword = ~varmask[1]),
       VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(CHIP, 2, .dword = ~varmask[2]),
       VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(CHIP, 3, .dword = ~varmask[3]));
-
-   unsigned primid_loc = ir3_find_input_loc(fs, VARYING_SLOT_PRIMITIVE_ID);
-   unsigned viewid_loc = ir3_find_input_loc(fs, VARYING_SLOT_VIEW_INDEX);
-
-   unsigned num_nonpos_var = fs->total_in;
-   if (FD_QUIRK(cs->device->physical_device->info, QCTDD08049535_numnonposvar_alignment) &&
-       (DIV_ROUND_UP(num_nonpos_var, 4) & 1))
-      num_nonpos_var += 4;
-
-   tu_cs_emit_regs(
-      cs,
-      VPC_PS_CNTL(CHIP, .numnonposvar = num_nonpos_var, .primidloc = primid_loc,
-                  .varying = fs && fs->total_in, .viewidloc = viewid_loc));
 }
 
 template <chip CHIP>
@@ -2970,6 +3087,14 @@ tu6_emit_vs(struct tu_cs *cs,
                   A6XX_VFD_CNTL_1_REGID4INST(instanceid_regid) |
                   A6XX_VFD_CNTL_1_REGID4PRIMID(vs_primitiveid_regid) |
                   A6XX_VFD_CNTL_1_REGID4VIEWID(viewid_regid));
+
+   if (CHIP >= A8XX) {
+      tu_cs_emit_regs(cs, VFD_CNTL_DRAW_PARAMS(CHIP,
+         .regid4drawid = ir3_find_sysval_regid(vs, SYSTEM_VALUE_DRAW_ID),
+         .regid4basevertex = ir3_find_sysval_regid(vs, SYSTEM_VALUE_BASE_VERTEX),
+         .regid4baseinstance = ir3_find_sysval_regid(vs, SYSTEM_VALUE_BASE_INSTANCE),
+         .unk24 = regid(63, 0)));
+   }
 }
 TU_GENX(tu6_emit_vs);
 
@@ -3071,11 +3196,6 @@ void
 tu6_emit_fs(struct tu_cs *cs,
             const struct ir3_shader_variant *fs)
 {
-   tu_cs_emit_pkt4(cs, REG_A6XX_VFD_CNTL_6, 1);
-   tu_cs_emit(cs, COND(fs && fs->reads_primid, A6XX_VFD_CNTL_6_PRIMID4PSEN));
-
-   tu_cs_emit_regs(cs, PC_PS_CNTL(CHIP, .primitiveiden = fs && fs->reads_primid));
-
    if (CHIP >= A7XX) {
       tu_cs_emit_regs(cs, GRAS_MODE_CNTL(CHIP, 0x2));
    }
@@ -3101,8 +3221,8 @@ tu6_emit_variant(struct tu_cs *cs,
                  uint32_t view_mask,
                  uint64_t binary_iova)
 {
-   if (stage == MESA_SHADER_COMPUTE) {
-      tu6_emit_cs_config<CHIP>(cs, xs, pvtmem_config, binary_iova);
+   if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_MESH || stage == MESA_SHADER_TASK) {
+      tu6_emit_cs_config<CHIP>(cs, stage, xs, pvtmem_config, binary_iova);
       return;
    }
 
@@ -3224,7 +3344,8 @@ tu_upload_shader(struct tu_device *dev,
 {
    const struct ir3_shader_variant *v = shader->variant;
    const struct ir3_shader_variant *binning = v ? v->binning : NULL;
-   const struct ir3_shader_variant *safe_const = shader->safe_const_variant;
+   const struct ir3_shader_variant *safe_const =
+      (v->type != MESA_SHADER_MESH && v->type != MESA_SHADER_TASK) ? shader->safe_const_variant : NULL;
    const struct ir3_shader_variant *safe_const_binning =
       safe_const && v->type == MESA_SHADER_VERTEX ? safe_const->binning : NULL;
 
@@ -3338,7 +3459,7 @@ tu_upload_shader(struct tu_device *dev,
          &sub_cs, v->type, binning, &pvtmem_config, hw_view_mask,
          binning_iova);
       /* emit an empty VPC */
-      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, binning, NULL, NULL, NULL, NULL);
+      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, binning, NULL, NULL, NULL, NULL, NULL);
       shader->binning_state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
    }
 
@@ -3349,7 +3470,7 @@ tu_upload_shader(struct tu_device *dev,
          &sub_cs, v->type, safe_const_binning, &pvtmem_config, hw_view_mask,
          safe_const_binning_iova);
       /* emit an empty VPC */
-      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, safe_const_binning, NULL, NULL, NULL, NULL);
+      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, safe_const_binning, NULL, NULL, NULL, NULL, NULL);
       shader->safe_const_binning_state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
    }
 
@@ -3360,12 +3481,12 @@ tu_upload_shader(struct tu_device *dev,
     */
    if (v->type == MESA_SHADER_GEOMETRY) {
       tu_cs_begin_sub_stream(&shader->cs, vpc_size, &sub_cs);
-      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, v, NULL);
+      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, v, NULL, NULL);
       shader->binning_state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
 
       if (safe_const) {
          tu_cs_begin_sub_stream(&shader->cs, vpc_size, &sub_cs);
-         TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, safe_const, NULL);
+         TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, safe_const, NULL, NULL);
          shader->safe_const_binning_state =
             tu_cs_end_draw_state(&shader->cs, &sub_cs);
       }
@@ -3457,6 +3578,12 @@ tu_shader_cache_process_blob(IO &io, struct tu_shader *shader)
    case MESA_SHADER_FRAGMENT:
       io.bytes(&shader->fs, sizeof(shader->fs));
       break;
+   case MESA_SHADER_MESH:
+      io.bytes(&shader->aqe_layout, sizeof(shader->aqe_layout));
+      break;
+   case MESA_SHADER_COMPUTE:
+      io.bytes(&shader->cmesh, sizeof(shader->cmesh));
+      break;
    default:
       break;
    }
@@ -3506,6 +3633,8 @@ tu_lower_nir(struct tu_device *dev,
              const struct ir3_shader_key *ir3_key,
              struct tu_shader_info *info)
 {
+   NIR_PASS(_, nir, tu_nir_lower_cooperative_matrix);
+
    const nir_opt_access_options access_options = {
       .is_vulkan = true,
    };
@@ -3596,7 +3725,8 @@ tu_lower_nir(struct tu_device *dev,
       tu_nir_lower_multiview_sw_fs(nir);
    }
 
-   if (nir->info.stage == MESA_SHADER_GEOMETRY)
+   if (nir->info.stage == MESA_SHADER_GEOMETRY ||
+       nir->info.stage == MESA_SHADER_MESH)
       nir->info.view_mask = key->multiview_mask;
 
    if (!key->multiview_mask)
@@ -3622,7 +3752,15 @@ tu_lower_nir(struct tu_device *dev,
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global_32bit_offset);
 
-   if (nir->info.stage == MESA_SHADER_COMPUTE) {
+   if (nir->info.stage == MESA_SHADER_TASK ||
+       nir->info.stage == MESA_SHADER_MESH) {
+      NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
+               nir_var_mem_task_payload, task_payload_type_info);
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_task_payload,
+               nir_address_format_32bit_offset);
+   }
+
+   if (mesa_shader_stage_uses_workgroup(nir->info.stage)) {
       NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
                nir_var_mem_shared, shared_type_info);
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
@@ -3694,10 +3832,20 @@ tu_shader_create(struct tu_device *dev,
 {
    struct tu_shader *shader = tu_shader_init(dev, key_data, key_size);
 
+   const bool fs_uses_interlock = nir->info.stage == MESA_SHADER_FRAGMENT &&
+      (nir->info.fs.pixel_interlock_ordered ||
+       nir->info.fs.pixel_interlock_unordered ||
+       nir->info.fs.sample_interlock_ordered ||
+       nir->info.fs.sample_interlock_unordered ||
+       nir->info.fs.shading_rate_interlock_ordered ||
+       nir->info.fs.shading_rate_interlock_unordered);
+
    if (!shader)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    shader->per_layer_viewport = info->per_layer_viewport;
+   if (nir->info.stage == MESA_SHADER_COMPUTE)
+      shader->cmesh = info->mesh;
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        key->fdm_per_layer) {
@@ -3717,12 +3865,15 @@ tu_shader_create(struct tu_device *dev,
       }
    }
 
+   if (nir->info.stage == MESA_SHADER_MESH)
+      shader->aqe_layout = info->aqe_layout;
+
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
    struct ir3_const_allocations const_allocs = {};
    NIR_PASS(_, nir, tu_lower_io, dev, shader, ir3_key, layout,
             key->read_only_input_attachments, key->dynamic_renderpass,
             &const_allocs);
-
-   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
    struct ir3_shader_nir_options nir_options;
    init_ir3_nir_options(&nir_options, key);
@@ -3766,7 +3917,9 @@ tu_shader_create(struct tu_device *dev,
    shader->variant =
       ir3_shader_create_variant(ir3_shader, ir3_key, executable_info);
 
-   if (ir3_exceeds_safe_constlen(shader->variant)) {
+   if (nir->info.stage != MESA_SHADER_MESH &&
+       nir->info.stage != MESA_SHADER_TASK &&
+       ir3_exceeds_safe_constlen(shader->variant)) {
       struct ir3_shader_key safe_constlen_key = *ir3_key;
       safe_constlen_key.safe_constlen = true;
       shader->safe_const_variant =
@@ -3819,6 +3972,7 @@ tu_shader_create(struct tu_device *dev,
       const struct ir3_shader_variant *fs = shader->variant;
       shader->fs.sample_shading = fs->sample_shading;
       shader->fs.has_fdm = key->fragment_density_map;
+      shader->fs.uses_interlock = fs_uses_interlock;
       if (fs->has_kill || fs->writes_smask)
          shader->fs.lrz.status |= TU_LRZ_FORCE_DISABLE_WRITE;
       if (fs->no_earlyz)
@@ -3865,19 +4019,28 @@ tu_link_shaders(struct tu_device *dev,
                 nir_shader **shaders,
                 unsigned shaders_count)
 {
-   nir_shader *link_shaders[MESA_SHADER_STAGES] = {};
+   nir_shader *link_shaders[MESA_SHADER_MESH_STAGES] = {};
    assert(shaders_count <= ARRAY_SIZE(link_shaders));
 
    unsigned link_shaders_count = 0;
 
-   for (unsigned i = 0; i < shaders_count; i++) {
+   nir_shader *mesh = shaders_count > MESA_SHADER_MESH ? shaders[MESA_SHADER_MESH] : NULL;
+   if (mesh)
+      link_shaders[link_shaders_count++] = mesh;
+
+   for (unsigned i = 0; i < MIN2(shaders_count, MESA_SHADER_STAGES); i++) {
       if (shaders[i]) {
          link_shaders[link_shaders_count++] = shaders[i];
       }
    }
 
-   nir_opt_varyings_bulk(link_shaders, link_shaders_count, true, UINT32_MAX,
-                         UINT32_MAX, link_opts, dev->compiler, NULL);
+   /* Cross-stage varying optimization is not yet handled for mesh shader
+    * outputs, so only skip it when a mesh shader is present.
+    */
+   if (!mesh) {
+      nir_opt_varyings_bulk(link_shaders, link_shaders_count, true, UINT32_MAX,
+                            UINT32_MAX, link_opts, dev->compiler, NULL);
+   }
 
    /* We have to make sure nir_recompute_io_bases is called at least once so
     * that num_inputs/num_outputs is correctly set for all shaders.
@@ -3909,6 +4072,50 @@ tu6_get_tessmode(const struct nir_shader *shader)
    }
 }
 
+/* Replaces the task and mesh shaders with compute shaders feeding a
+ * generated vertex shader.
+ */
+static void
+tu_lower_mesh_pipeline(struct tu_device *dev, nir_shader **nir,
+                       struct tu_shader_info *info, void *mem_ctx)
+{
+   nir_shader *ms = nir[MESA_SHADER_MESH];
+   struct tu_mesh_io io;
+   tu_mesh_gather_io(ms, &io);
+
+   nir[MESA_SHADER_VERTEX] =
+      tu_mesh_build_vs(ms, &io, ir3_get_compiler_options(dev->compiler));
+   ralloc_steal(mem_ctx, nir[MESA_SHADER_VERTEX]);
+
+   unsigned payload_stride = 0;
+   if (nir[MESA_SHADER_TASK]) {
+      payload_stride = tu_mesh_lower_ts(nir[MESA_SHADER_TASK]);
+      info[MESA_SHADER_TASK].mesh = (struct tu_mesh_state) {
+         .chunk_workgroups = tu_mesh_task_chunk(payload_stride),
+         .task_payload_stride = payload_stride,
+      };
+   }
+
+   VkPrimitiveTopology topology =
+      io.verts_per_prim == 1 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST :
+      io.verts_per_prim == 2 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST :
+                               VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+   tu_mesh_lower_ms(ms, &io, payload_stride);
+   info[MESA_SHADER_MESH].mesh = (struct tu_mesh_state) {
+      .stride = io.stride,
+      .chunk_workgroups = io.chunk_workgroups,
+      .task_payload_stride = payload_stride,
+      .max_primitives = (uint16_t) io.max_primitives,
+      .verts_per_prim = (uint8_t) io.verts_per_prim,
+      .topology = (uint8_t) topology,
+   };
+
+   if (nir[MESA_SHADER_FRAGMENT])
+      tu_mesh_lower_fs_inputs(nir[MESA_SHADER_FRAGMENT],
+                              io.writes_primitive_id);
+}
+
 VkResult
 tu_compile_shaders(struct tu_device *device,
                    VkPipelineCreateFlags2KHR pipeline_flags,
@@ -3924,11 +4131,17 @@ tu_compile_shaders(struct tu_device *device,
                    VkPipelineCreationFeedback *stage_feedbacks)
 {
    struct ir3_shader_key ir3_key = {};
-   struct tu_shader_info info[MESA_SHADER_STAGES] = {};
+   struct tu_shader_info info[MESA_SHADER_MESH_STAGES] = {};
+   bool compute_mesh =
+      device->physical_device->mesh_shader_mode == TU_MESH_SHADER_COMPUTE;
+   bool native_mesh = false;
+   unsigned mesh_verts_per_prim = 0;
+   nir_shader *mesh_nir[2] = {};
    VkResult result = VK_SUCCESS;
    void *mem_ctx = ralloc_context(NULL);
 
-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+   for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
+        stage < MESA_SHADER_MESH_STAGES;
         stage = static_cast<mesa_shader_stage>(stage + 1)) {
       const VkPipelineShaderStageCreateInfo *stage_info = stage_infos[stage];
       if (!stage_info)
@@ -3968,7 +4181,7 @@ tu_compile_shaders(struct tu_device *device,
 
    if (nir_initial_disasm) {
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
-           stage < MESA_SHADER_STAGES;
+           stage < MESA_SHADER_MESH_STAGES;
            stage = static_cast<mesa_shader_stage>(stage + 1)) {
       if (!nir[stage])
          continue;
@@ -3978,9 +4191,37 @@ tu_compile_shaders(struct tu_device *device,
       }
    }
 
-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+   /* The fragment shader of a mesh pipeline knows its primitive type, which
+    * the compute path loses when it lowers the mesh shader below.
+    */
+   if (nir[MESA_SHADER_MESH] &&
+       nir[MESA_SHADER_MESH]->info.stage == MESA_SHADER_MESH) {
+      mesh_verts_per_prim = mesa_vertices_per_prim(
+         (enum mesa_prim) nir[MESA_SHADER_MESH]->info.mesh.primitive_type);
+   }
+
+   if (compute_mesh && nir[MESA_SHADER_MESH] &&
+       nir[MESA_SHADER_MESH]->info.stage == MESA_SHADER_MESH) {
+      if (nir_out) {
+         mesh_nir[0] = nir_shader_clone(NULL, nir[MESA_SHADER_MESH]);
+         if (nir[MESA_SHADER_TASK])
+            mesh_nir[1] = nir_shader_clone(NULL, nir[MESA_SHADER_TASK]);
+      }
+      tu_lower_mesh_pipeline(device, nir, info, mem_ctx);
+   } else if (compute_mesh && nir[MESA_SHADER_FRAGMENT]) {
+      tu_mesh_lower_fs_inputs(nir[MESA_SHADER_FRAGMENT], false);
+   }
+
+   native_mesh = !compute_mesh && nir[MESA_SHADER_MESH];
+   if (native_mesh) {
+      if (nir[MESA_SHADER_TASK])
+         NIR_PASS(_, nir[MESA_SHADER_TASK], tu_nir_prepare_task_aqe);
+      NIR_PASS(_, nir[MESA_SHADER_MESH], tu_nir_prepare_mesh_aqe);
+   }
+
+   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_MESH_STAGES;
         stage = static_cast<mesa_shader_stage>(stage + 1)) {
-      if (!nir[stage])
+      if (!stage_infos[stage])
          continue;
 
       int64_t stage_start = os_time_get_nano();
@@ -3990,16 +4231,60 @@ tu_compile_shaders(struct tu_device *device,
       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
    }
 
-   tu_link_shaders(device, nir, MESA_SHADER_STAGES);
+   /* With the compute path the task and mesh stages are compute shaders by
+    * now and are not linked with the graphics stages.
+    */
+   tu_link_shaders(device, nir,
+                   compute_mesh ? MESA_SHADER_FRAGMENT + 1 : MESA_SHADER_MESH_STAGES);
 
    if (nir_out) {
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
-           stage < MESA_SHADER_STAGES; stage = static_cast<mesa_shader_stage>(stage + 1)) {
+           stage < MESA_SHADER_MESH_STAGES; stage = static_cast<mesa_shader_stage>(stage + 1)) {
          if (!nir[stage])
+            continue;
+
+         if (compute_mesh && (stage > MESA_SHADER_FRAGMENT ||
+                              (stage == MESA_SHADER_VERTEX && nir[MESA_SHADER_MESH])))
             continue;
 
          nir_out[stage] = nir_shader_clone(NULL, nir[stage]);
       }
+      if (compute_mesh) {
+         nir_out[MESA_SHADER_MESH] = mesh_nir[0];
+         nir_out[MESA_SHADER_TASK] = mesh_nir[1];
+      }
+   }
+
+   if (native_mesh) {
+      const nir_lower_idiv_options idiv_options = {
+         .allow_fp16 = true,
+      };
+
+      if (nir[MESA_SHADER_TASK]) {
+         nir_shader *task = nir[MESA_SHADER_TASK];
+         const nir_lower_task_shader_options task_options = {
+            .payload_to_shared_for_atomics = true,
+            .payload_to_shared_for_small_types = true,
+         };
+         NIR_PASS(_, task, nir_lower_task_shader, task_options);
+         NIR_PASS(_, task, tu_nir_lower_task_aqe);
+         NIR_PASS(_, task, nir_lower_compute_system_values, NULL);
+         NIR_PASS(_, task, nir_opt_idiv_const, 8);
+         NIR_PASS(_, task, nir_lower_idiv, &idiv_options);
+      }
+
+      nir_shader *mesh = nir[MESA_SHADER_MESH];
+      uint32_t fs_per_vertex_var_mask = 0;
+      if (nir[MESA_SHADER_FRAGMENT]) {
+         tu_nir_mesh_aqe_link_fs(mesh, nir[MESA_SHADER_FRAGMENT],
+                                 &fs_per_vertex_var_mask);
+      }
+      NIR_PASS(_, mesh, tu_nir_lower_mesh_aqe,
+               &info[MESA_SHADER_MESH].aqe_layout,
+               !nir[MESA_SHADER_FRAGMENT], fs_per_vertex_var_mask);
+      NIR_PASS(_, mesh, nir_lower_compute_system_values, NULL);
+      NIR_PASS(_, mesh, nir_opt_idiv_const, 8);
+      NIR_PASS(_, mesh, nir_lower_idiv, &idiv_options);
    }
 
    /* With pipelines, tessellation modes can be set on either shader, for
@@ -4030,7 +4315,7 @@ tu_compile_shaders(struct tu_device *device,
       ir3_key.tessellation = tu6_get_tessmode(tes);
    }
 
-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_MESH_STAGES;
         stage = static_cast<mesa_shader_stage>(stage + 1)) {
       if (!nir[stage])
          continue;
@@ -4052,7 +4337,7 @@ tu_compile_shaders(struct tu_device *device,
    if (nir[MESA_SHADER_TESS_CTRL] && !nir[MESA_SHADER_FRAGMENT])
       ir3_key.tcs_store_primid = true;
 
-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_MESH_STAGES;
         stage = static_cast<mesa_shader_stage>(stage + 1)) {
       if (!nir[stage] || shaders[stage])
          continue;
@@ -4063,10 +4348,25 @@ tu_compile_shaders(struct tu_device *device,
       memcpy(shader_blake3, pipeline_blake3, BLAKE3_KEY_LEN);
       shader_blake3[BLAKE3_KEY_LEN] = static_cast<unsigned char>(stage);
 
+      /* Fragment inputs are placed where the mesh shader writes them. */
+      struct ir3_shader_key stage_ir3_key = ir3_key;
+      if (native_mesh && stage == MESA_SHADER_FRAGMENT) {
+         tu_mesh_aqe_fs_key(&info[MESA_SHADER_MESH].aqe_layout,
+                            &stage_ir3_key);
+      }
+      if (stage == MESA_SHADER_FRAGMENT &&
+          device->physical_device->info->chip >= 8) {
+         stage_ir3_key.bary_verts_per_prim = mesh_verts_per_prim ?
+            mesh_verts_per_prim : keys[MESA_SHADER_FRAGMENT].verts_per_prim;
+         stage_ir3_key.provoking_vtx_last =
+            keys[MESA_SHADER_FRAGMENT].provoking_vtx_last;
+      }
+
       result = tu_shader_create(device,
                                 &shaders[stage], nir[stage], &keys[stage],
                                 &info[stage],
-                                &ir3_key, shader_blake3, sizeof(shader_blake3),
+                                &stage_ir3_key, shader_blake3,
+                                sizeof(shader_blake3),
                                 layout, !!nir_initial_disasm);
       if (result != VK_SUCCESS) {
          goto fail;
@@ -4082,7 +4382,7 @@ tu_compile_shaders(struct tu_device *device,
 fail:
    ralloc_free(mem_ctx);
 
-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_MESH_STAGES;
         stage = static_cast<mesa_shader_stage>(stage + 1)) {
       if (shaders[stage]) {
          tu_shader_destroy(device, shaders[stage]);
@@ -4103,7 +4403,12 @@ tu_shader_key_subgroup_size(struct tu_shader_key *key,
                             struct tu_device *dev)
 {
    enum ir3_wavesize_option api_wavesize, real_wavesize;
-   if (!dev->physical_device->expose_double_threadsize) {
+   if (subgroup_info && subgroup_info->requiredSubgroupSize == 32 &&
+       dev->compiler->info->threadsize_base == 64 &&
+       dev->instance->drirc.misc.advertise_wave32_compat) {
+      api_wavesize = IR3_HALF_ONLY;
+      real_wavesize = IR3_SINGLE_ONLY;
+   } else if (!dev->physical_device->expose_double_threadsize) {
       api_wavesize = IR3_SINGLE_ONLY;
       real_wavesize = IR3_SINGLE_ONLY;
    } else {
@@ -4112,6 +4417,11 @@ tu_shader_key_subgroup_size(struct tu_shader_key *key,
       } else {
          if (subgroup_info) {
             if (subgroup_info->requiredSubgroupSize == dev->compiler->info->threadsize_base) {
+               api_wavesize = IR3_SINGLE_ONLY;
+            } else if (dev->instance->drirc.misc.advertise_wave32_compat &&
+                       subgroup_info->requiredSubgroupSize <
+                          dev->compiler->info->threadsize_base) {
+               /* Only advertised for compatibility, compile at the base size. */
                api_wavesize = IR3_SINGLE_ONLY;
             } else {
                assert(subgroup_info->requiredSubgroupSize == dev->compiler->info->threadsize_base * 2);
@@ -4257,6 +4567,45 @@ tu_destroy_empty_shaders(struct tu_device *dev)
    vk_pipeline_cache_object_unref(&dev->vk, &dev->empty_gs->base);
    vk_pipeline_cache_object_unref(&dev->vk, &dev->empty_fs->base);
    vk_pipeline_cache_object_unref(&dev->vk, &dev->empty_fs_fdm->base);
+}
+
+static VkResult
+tu_mesh_setup_create(struct tu_device *dev, struct tu_shader **shader)
+{
+   nir_shader *nir =
+      tu_mesh_build_setup_cs(ir3_get_compiler_options(dev->compiler));
+
+   struct tu_shader_key key = {};
+   tu_shader_key_subgroup_size(&key, true, false, NULL, dev);
+   struct ir3_shader_key ir3_key = {};
+   struct tu_shader_info info = {};
+   struct tu_pipeline_layout layout = {};
+
+   tu_lower_nir(dev, nir, &key, &ir3_key, &info);
+   return tu_shader_create(dev, shader, nir, &key, &info, &ir3_key, NULL, 0,
+                           &layout, false);
+}
+
+VkResult
+tu_init_mesh_shading(struct tu_device *dev)
+{
+   if (p_atomic_read(&dev->mesh_setup))
+      return VK_SUCCESS;
+
+   VkResult result = VK_SUCCESS;
+   mtx_lock(&dev->mutex);
+   if (!dev->mesh_ring) {
+      result = tu_bo_init_new(dev, NULL, &dev->mesh_ring, TU_MESH_RING_SIZE,
+                              TU_BO_ALLOC_INTERNAL_RESOURCE, "mesh ring");
+   }
+   if (result == VK_SUCCESS && !dev->mesh_setup) {
+      struct tu_shader *setup;
+      result = tu_mesh_setup_create(dev, &setup);
+      if (result == VK_SUCCESS)
+         p_atomic_set(&dev->mesh_setup, setup);
+   }
+   mtx_unlock(&dev->mutex);
+   return result;
 }
 
 void

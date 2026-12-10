@@ -39,7 +39,7 @@
 #define TU_BORDER_COLOR_COUNT 4096
 #define TU_BORDER_COLOR_BUILTIN 6
 
-#define TU_BLIT_SHADER_SIZE 4096
+#define TU_BLIT_SHADER_SIZE 8192
 
 /* extra space in vsc draw/prim streams */
 #define VSC_PAD 0x40
@@ -48,6 +48,7 @@ enum global_shader {
    GLOBAL_SH_VS_BLIT,
    GLOBAL_SH_VS_MULTI_BLIT,
    GLOBAL_SH_VS_CLEAR,
+   GLOBAL_SH_VS_COPY_MEMORY_INDIRECT,
    GLOBAL_SH_FS_BLIT,
    GLOBAL_SH_FS_BLIT_ZSCALE,
    GLOBAL_SH_FS_BLIT_SWAP_COORDS,
@@ -57,6 +58,16 @@ enum global_shader {
    GLOBAL_SH_FS_RESOLVE_MS2,
    GLOBAL_SH_FS_RESOLVE_MS4,
    GLOBAL_SH_FS_RESOLVE_MS8,
+   GLOBAL_SH_FS_RESOLVE_AVERAGE,
+   GLOBAL_SH_FS_RESOLVE_MIN,
+   GLOBAL_SH_FS_RESOLVE_MAX,
+   GLOBAL_SH_FS_RESOLVE_MIN_UINT,
+   GLOBAL_SH_FS_RESOLVE_MAX_UINT,
+   GLOBAL_SH_FS_RESOLVE_D24_AVERAGE,
+   GLOBAL_SH_FS_RESOLVE_D24_MIN,
+   GLOBAL_SH_FS_RESOLVE_D24_MAX,
+   GLOBAL_SH_FS_COPY_MEMORY_INDIRECT,
+   GLOBAL_SH_FS_COPY_MEMORY_INDIRECT_UINT,
    GLOBAL_SH_FS_CLEAR0,
    GLOBAL_SH_FS_CLEAR_MAX = GLOBAL_SH_FS_CLEAR0 + MAX_RTS,
    GLOBAL_SH_COUNT,
@@ -80,7 +91,22 @@ struct tu_queue_family {
    const VkQueueFamilyProperties *properties;
 };
 
+enum tu_kgsl_sync_impl_type {
+   TU_KGSL_SYNC_IMPL_TYPE_SYNCOBJ,
+   TU_KGSL_SYNC_IMPL_TYPE_TIMELINE,
+};
+
 extern uint64_t os_page_size;
+
+enum tu_mesh_shader_mode {
+   TU_MESH_SHADER_NONE,
+   /* Task and mesh shaders run on the hardware mesh pipeline (AQE). */
+   TU_MESH_SHADER_NATIVE,
+   /* Task and mesh shaders are compiled to compute and drawn through a
+    * generated vertex shader.
+    */
+   TU_MESH_SHADER_COMPUTE,
+};
 
 struct tu_physical_device
 {
@@ -123,6 +149,8 @@ struct tu_physical_device
 
    bool has_set_iova;
    bool has_raytracing;
+   bool has_aqe;
+   enum tu_mesh_shader_mode mesh_shader_mode;
    bool has_vm_bind;
    /* Whether a sparse queue can be created. */
    bool has_sparse;
@@ -138,6 +166,8 @@ struct tu_physical_device
    uint64_t va_size;
 
    bool has_cached_coherent_memory;
+   /* The kernel can import application memory IO-coherently. */
+   bool has_host_ptr_import;
    bool has_cached_non_coherent_memory;
    /* Index for device local, host-coherent, host-cached memory.
     * Only set to positive index when overwriting device-local, uncached memory
@@ -189,9 +219,11 @@ struct tu_physical_device
    /* Heap usage, shared with other instances using the same device */
    struct vk_memory_budget *memory_budget;
 
+   enum tu_kgsl_sync_impl_type kgsl_sync_impl_type;
    struct vk_sync_type syncobj_type;
+   struct vk_sync_binary_type binary_type;
    struct vk_sync_timeline_type timeline_type;
-   const struct vk_sync_type *sync_types[3];
+   const struct vk_sync_type *sync_types[4];
 
    uint32_t device_count;
 };
@@ -221,7 +253,7 @@ struct tu6_global
    uint32_t shaders[TU_BLIT_SHADER_SIZE];
 
    uint32_t seqno_dummy;          /* dummy seqno for CP_EVENT_WRITE */
-   uint32_t _pad0;
+   uint32_t always_one;
    volatile uint32_t vsc_draw_overflow;
    uint32_t _pad1;
    volatile uint32_t vsc_prim_overflow;
@@ -318,6 +350,10 @@ struct tu_device
    uint32_t device_idx;
    int fd;
 
+   /* Indexed-draw split for the Cyberpunk 2077 hang workaround. */
+   bool split_indexed_draws;
+   uint32_t indexed_draw_chunk;
+
    struct ir3_compiler *compiler;
 
    /* Backup in-memory cache to be used if the app doesn't provide one */
@@ -361,6 +397,12 @@ struct tu_device
    struct tu_suballocator kgsl_profiling_suballoc;
    mtx_t kgsl_profiling_mutex;
 
+   /* KGSL: placeholder BO bound over a sparse range before it is unbound,
+    * created on the first unbind.
+    */
+   struct tu_bo *sparse_unbind_bo;
+   mtx_t sparse_unbind_bo_mutex;
+
    /* VkEvent BO suballocator.  Synchronized by event_mutex.
     */
    struct tu_suballocator event_suballoc;
@@ -376,6 +418,15 @@ struct tu_device
 
    /* Lazily allocated, protected by the device mutex. */
    struct tu_bo *tess_bo;
+
+   /* Similar to tess_bo but for mesh shaders. */
+   struct tu_bo *mesh_bo;
+
+   /* Mesh shading emulation state, created with the first mesh pipeline and
+    * protected by the device mutex.
+    */
+   struct tu_bo *mesh_ring;
+   struct tu_shader *mesh_setup;
 
    struct ir3_shader_variant *global_shader_variants[GLOBAL_SH_COUNT];
    struct ir3_shader *global_shaders[GLOBAL_SH_COUNT];

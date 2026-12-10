@@ -1,0 +1,50 @@
+/*
+ * Copyright © 2026 GameNative
+ * SPDX-License-Identifier: MIT
+ */
+
+#version 460
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+/* One workgroup copies one VkCopyMemoryIndirectCommandKHR. Every invocation
+ * moves one dword per iteration, so the workgroup advances by 256 bytes.
+ * The extension requires src, dst and size to be 4-byte aligned.
+ */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* The command array only has to be 4-byte aligned, so read the 64-bit
+ * fields as pairs of dwords.
+ */
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer CopyCommand {
+   uvec2 src_address;
+   uvec2 dst_address;
+   uvec2 size;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SrcWord {
+   uint value;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer DstWord {
+   uint value;
+};
+
+layout(push_constant) uniform PushConstants {
+   uint64_t command_address;
+};
+
+void
+main()
+{
+   CopyCommand command = CopyCommand(command_address);
+   uint64_t src_address = packUint2x32(command.src_address);
+   uint64_t dst_address = packUint2x32(command.dst_address);
+   uint64_t size = packUint2x32(command.size);
+
+   for (uint64_t offset = uint64_t(gl_LocalInvocationIndex) * 4; offset < size;
+        offset += 256) {
+      DstWord(dst_address + offset).value = SrcWord(src_address + offset).value;
+   }
+}

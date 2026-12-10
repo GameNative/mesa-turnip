@@ -363,6 +363,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_hs_patch_stride_ir3:
    case nir_intrinsic_load_tess_factor_base_ir3:
    case nir_intrinsic_load_tess_param_base_ir3:
+   case nir_intrinsic_load_mesh_ring_ir3:
    case nir_intrinsic_load_primitive_location_ir3:
    case nir_intrinsic_preamble_start_ir3:
    case nir_intrinsic_optimization_barrier_sgpr_amd:
@@ -994,6 +995,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_barycentric_coord_sample:
    case nir_intrinsic_load_barycentric_coord_at_sample:
    case nir_intrinsic_load_barycentric_coord_at_offset:
+   case nir_intrinsic_load_barycentric_coord_ir3:
+   case nir_intrinsic_select_barycentric_at_center_ir3:
    case nir_intrinsic_load_var_pan:
    case nir_intrinsic_load_var_buf_pan:
    case nir_intrinsic_load_var_special_pan:

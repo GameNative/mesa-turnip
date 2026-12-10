@@ -747,6 +747,81 @@ ir3_nir_min_lod_workaround(nir_shader *shader)
       nir_metadata_control_flow, NULL);
 }
 
+/* Sampling a cube map with a direction that has no defined face projection
+ * can hang the GPU. Such directions give undefined results, so replace any
+ * direction with an infinite or NaN component, and the zero vector (of
+ * either sign), with +Z.
+ */
+static bool
+ir3_nir_lower_cube_coord_cb(struct nir_builder *b, nir_tex_instr *tex,
+                            void *_data)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE)
+      return false;
+
+   int src_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (src_idx < 0)
+      return false;
+
+   nir_def *coord = tex->src[src_idx].src.ssa;
+   unsigned bit_size = coord->bit_size;
+
+   uint64_t exp_mask, abs_mask;
+   switch (bit_size) {
+   case 16:
+      exp_mask = 0x7c00;
+      abs_mask = 0x7fff;
+      break;
+   case 32:
+      exp_mask = 0x7f800000;
+      abs_mask = 0x7fffffff;
+      break;
+   case 64:
+      exp_mask = 0x7ff0000000000000ull;
+      abs_mask = 0x7fffffffffffffffull;
+      break;
+   default:
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *dir = nir_trim_vector(b, coord, 3);
+
+   nir_def *non_finite =
+      nir_bany(b, nir_ieq_imm(b, nir_iand_imm(b, dir, exp_mask), exp_mask));
+
+   nir_def *abs_bits = nir_iand_imm(b, dir, abs_mask);
+   nir_def *zero =
+      nir_ieq_imm(b, nir_ior(b, nir_ior(b, nir_channel(b, abs_bits, 0),
+                                        nir_channel(b, abs_bits, 1)),
+                             nir_channel(b, abs_bits, 2)), 0);
+
+   nir_def *pos_z = nir_vec3(b, nir_imm_floatN_t(b, 0.0, bit_size),
+                             nir_imm_floatN_t(b, 0.0, bit_size),
+                             nir_imm_floatN_t(b, 1.0, bit_size));
+   dir = nir_bcsel(b, nir_ior(b, non_finite, zero), pos_z, dir);
+
+   nir_def *comps[4] = {
+      nir_channel(b, dir, 0),
+      nir_channel(b, dir, 1),
+      nir_channel(b, dir, 2),
+   };
+   if (coord->num_components > 3)
+      comps[3] = nir_channel(b, coord, 3);
+
+   nir_src_rewrite(&tex->src[src_idx].src,
+                   nir_vec(b, comps, coord->num_components));
+   return true;
+}
+
+static bool
+ir3_nir_lower_cube_coord(nir_shader *shader)
+{
+   return nir_shader_tex_pass(shader, ir3_nir_lower_cube_coord_cb,
+                              nir_metadata_control_flow, NULL);
+}
+
 void
 ir3_finalize_nir(struct ir3_compiler *compiler,
                  const struct ir3_shader_nir_options *options,
@@ -816,6 +891,9 @@ ir3_finalize_nir(struct ir3_compiler *compiler,
 
    NIR_PASS(_, s, ir3_nir_lower_sparse_residency);
    NIR_PASS(_, s, ir3_nir_min_lod_workaround);
+
+   if (compiler->info->props.cube_coord_hang_quirk)
+      NIR_PASS(_, s, ir3_nir_lower_cube_coord);
 
    /* for opencl kernels, TPL1_MODE_CNTL should be configured for
     * isammode=CL and .arraycoordroundmode = ROUND_NEAREST_EVEN,
@@ -1038,12 +1116,14 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
    MESA_TRACE_FUNC();
 
    if (s->info.stage == MESA_SHADER_FRAGMENT) {
-      /* NOTE: nir_opt_barycentric comes first, since it
-       * produces load_barycentric_at_offset:
+      /* NOTE: ir3_nir_lower_barycentric_coord_at_offset and
+       * nir_opt_barycentric come first, since they produce
+       * load_barycentric_at_offset:
        */
+      NIR_PASS(_, s, ir3_nir_lower_barycentric_coord_at_offset);
       NIR_PASS(_, s, nir_opt_barycentric, true);
       NIR_PASS(_, s, ir3_nir_lower_load_sample_pos);
-      NIR_PASS(_, s, ir3_nir_lower_load_barycentric_at_offset);
+      NIR_PASS(_, s, ir3_nir_lower_load_barycentric_at_offset, compiler);
       NIR_PASS(_, s, nir_lower_fb_read);
       if (compiler->gen == 5)
          NIR_PASS(_, s, ir3_nir_lower_fb_read_offset);
@@ -1093,6 +1173,9 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
        * it here. Beyond this point nir_intrinsic_load_subgroup_size will return
        * the "real" subgroup size.
        */
+      if (shader->options.api_wavesize == IR3_HALF_ONLY)
+         OPT(s, ir3_nir_lower_half_subgroups);
+
       unsigned subgroup_size = 0, max_subgroup_size = 0;
       ir3_shader_get_subgroup_size(compiler, &shader->options, s->info.stage,
                                    &subgroup_size, &max_subgroup_size);
@@ -1129,9 +1212,13 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
       OPT(s, ir3_nir_lower_shuffle, shader);
    }
 
-   if (mesa_shader_stage_is_compute(s->info.stage)) {
+   if (mesa_shader_stage_uses_workgroup(s->info.stage)) {
       bool progress = false;
       NIR_PASS(progress, s, ir3_nir_lower_subgroup_id_cs, shader);
+
+      /* Half-wave subgroup ids assume invocations are laid out linearly. */
+      if (shader->options.api_wavesize == IR3_HALF_ONLY)
+         shader->cs.force_linear_dispatch = true;
 
       if (s->info.derivative_group == DERIVATIVE_GROUP_LINEAR)
          shader->cs.force_linear_dispatch = true;
@@ -1268,6 +1355,18 @@ atomic_supported(const nir_instr * instr, const void * data)
 {
    /* No atomic 64b arithmetic is supported in A7XX so far */
    return nir_instr_as_intrinsic(instr)->def.bit_size != 64;
+}
+
+static bool
+atomic_supported_64b_image_umax(const nir_instr *instr, const void *data)
+{
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+   if (intr->def.bit_size != 64)
+      return true;
+
+   return intr->intrinsic == nir_intrinsic_bindless_image_atomic &&
+          nir_intrinsic_atomic_op(intr) == nir_atomic_op_umax;
 }
 
 /**
@@ -1473,7 +1572,7 @@ ir3_nir_set_threadsize(struct ir3_shader_variant *v, const nir_shader *s)
    if (v->shader_options.real_wavesize != IR3_SINGLE_OR_DOUBLE)
       return;
 
-   if (mesa_shader_stage_is_compute(v->type)) {
+   if (mesa_shader_stage_uses_workgroup(v->type)) {
       struct ir3_compiler *compiler = v->compiler;
       const shader_info *info = &s->info;
       unsigned threads_per_wg = info->workgroup_size[0] *
@@ -1638,7 +1737,10 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
                    &limit_pressure);
 
    /* Lower scratch writemasks */
-   progress |= OPT(s, nir_lower_atomics, atomic_supported);
+   progress |= OPT(s, nir_lower_atomics,
+                   so->compiler->info->props.has_native_64b_image_umax
+                      ? atomic_supported_64b_image_umax
+                      : atomic_supported);
 
    if (OPT(s, nir_lower_locals_to_regs, 1)) {
       progress = true;
@@ -1827,13 +1929,26 @@ ir3_get_driver_param_info(const nir_shader *shader,
       param_info->offset = IR3_DP_CS(base_group_x);
       break;
    case nir_intrinsic_load_num_workgroups:
-      param_info->offset = IR3_DP_CS(num_work_groups_x);
+      switch (shader->info.stage) {
+      case MESA_SHADER_MESH:
+         param_info->offset = IR3_DP_MESH(num_work_groups_x);
+         break;
+      case MESA_SHADER_TASK:
+         param_info->offset = IR3_DP_TASK(num_work_groups_x);
+         break;
+      case MESA_SHADER_COMPUTE:
+      case MESA_SHADER_KERNEL:
+         param_info->offset = IR3_DP_CS(num_work_groups_x);
+         break;
+      default:
+         UNREACHABLE("unknown stage");
+      }
       break;
    case nir_intrinsic_load_workgroup_size:
       param_info->offset = IR3_DP_CS(local_group_size_x);
       break;
    case nir_intrinsic_load_subgroup_size:
-      if (mesa_shader_stage_is_compute(shader->info.stage)) {
+      if (mesa_shader_stage_uses_workgroup(shader->info.stage)) {
          param_info->offset = IR3_DP_CS(subgroup_size);
       } else if (shader->info.stage == MESA_SHADER_FRAGMENT) {
          param_info->offset = IR3_DP_FS(subgroup_size);
@@ -2140,18 +2255,21 @@ ir3_nir_intrinsic_barycentric_sysval(nir_intrinsic_instr *intr)
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_coord_pixel:
       if (interp_mode == INTERP_MODE_NOPERSPECTIVE)
          sysval = SYSTEM_VALUE_BARYCENTRIC_LINEAR_PIXEL;
       else
          sysval = SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL;
       break;
    case nir_intrinsic_load_barycentric_centroid:
+   case nir_intrinsic_load_barycentric_coord_centroid:
       if (interp_mode == INTERP_MODE_NOPERSPECTIVE)
          sysval = SYSTEM_VALUE_BARYCENTRIC_LINEAR_CENTROID;
       else
          sysval = SYSTEM_VALUE_BARYCENTRIC_PERSP_CENTROID;
       break;
    case nir_intrinsic_load_barycentric_sample:
+   case nir_intrinsic_load_barycentric_coord_sample:
       if (interp_mode == INTERP_MODE_NOPERSPECTIVE)
          sysval = SYSTEM_VALUE_BARYCENTRIC_LINEAR_SAMPLE;
       else

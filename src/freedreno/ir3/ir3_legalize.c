@@ -979,7 +979,7 @@ static void
 apply_push_consts_load_macro(struct ir3_legalize_ctx *ctx,
                              struct ir3_block *block)
 {
-   foreach_instr (n, &block->instr_list) {
+   foreach_instr_safe (n, &block->instr_list) {
       if (n->opc == OPC_PUSH_CONSTS_LOAD_MACRO) {
          struct ir3_instruction *stsc =
             ir3_instr_create_at(ir3_after_instr(n), OPC_STSC, 0, 2);
@@ -998,7 +998,6 @@ apply_push_consts_load_macro(struct ir3_legalize_ctx *ctx,
          }
 
          list_delinit(&n->node);
-         break;
       } else if (!is_meta(n)) {
          break;
       }
@@ -1602,7 +1601,7 @@ dbg_nop_sched(struct ir3 *ir, struct ir3_shader_variant *so)
 }
 
 static void
-dbg_expand_rpt(struct ir3 *ir)
+expand_rpt(struct ir3 *ir, bool only_cat4)
 {
    foreach_block (block, &ir->block_list) {
       foreach_instr_safe (instr, &block->instr_list) {
@@ -1611,6 +1610,9 @@ dbg_expand_rpt(struct ir3 *ir)
              instr->opc == OPC_SCT) {
             continue;
          }
+
+         if (only_cat4 && opc_cat(instr->opc) != 4)
+            continue;
 
          for (unsigned i = 0; i <= instr->repeat; ++i) {
             struct ir3_instruction *rpt = ir3_instr_clone(instr);
@@ -2608,7 +2610,9 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
           ctx->compiler->gen >= 5);
 
    if (ir3_shader_debug & IR3_DBG_EXPANDRPT) {
-      dbg_expand_rpt(ir);
+      expand_rpt(ir, false);
+   } else if (ctx->compiler->info->props.has_cat4_rpt_quirk) {
+      expand_rpt(ir, true);
    }
 
    /* process each block: */

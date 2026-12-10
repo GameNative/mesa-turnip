@@ -2469,7 +2469,7 @@ by a particular renderpass/blit.
 		<bitfield name="SAMPLE_MASK" low="16" high="31"/>
 	</reg32>
 	<reg32 offset="0x8866" name="RB_LB_PARAM_LIMIT" variants="A8XX-" usage="draw">
-		<bitfield name="PRIMALLOCTHRESHOLD" low="0" high="2" type="uint"/>
+		<bitfield name="PRIMALLOCTHRESHOLD" low="0" high="3" type="uint"/>
 	</reg32>
 	<reg32 offset="0x8870" name="RB_DEPTH_PLANE_CNTL" type="a6xx_depth_plane_cntl" usage="draw"/>
 
@@ -2593,6 +2593,7 @@ by a particular renderpass/blit.
 
 	<reg32 offset="0x88d4" name="RB_RESOLVE_WINDOW_OFFSET" type="a6xx_reg_xy" usage="resolve"/>
 	<reg32 offset="0x88d5" name="RB_RESOLVE_GMEM_BUFFER_INFO" usage="resolve">
+		<bitfield name="SRGB" pos="0" type="boolean" variants="A8XX-"/>
 		<bitfield name="SAMPLES" low="3" high="4" type="a3xx_msaa_samples"/>
 	</reg32>
 	<reg32 offset="0x88d6" name="RB_RESOLVE_GMEM_BUFFER_BASE" low="12" high="31" shr="12" usage="resolve"/>
@@ -3088,6 +3089,15 @@ by a particular renderpass/blit.
 		<reg32 offset="0" name="DISABLE"/>
 	</array>
 
+	<reg32 offset="0x925a" name="VPC_VARYING_PER_VERTEX_MASK" variants="A8XX-" usage="draw">
+		<doc>
+			Undocumented, meaning inferred: one bit per varying
+			component (inloc) that the FS reads per vertex with ldlv.
+			0x7 is written when the FS reads gl_BaryCoordEXT but
+			has no per-vertex inputs.
+		</doc>
+	</reg32>
+
 	<bitset name="a6xx_vpc_so_mapping_wptr" inline="yes">
 		<!--
 			Choose which DWORD to write to. There is an array of
@@ -3159,6 +3169,18 @@ by a particular renderpass/blit.
 	<reg32 offset="0x9236" name="VPC_REPLACE_MODE_CNTL" type="a6xx_vpc_replace_mode_cntl" variants="A6XX-A7XX" usage="cmd"/>
 	<reg32 offset="0x9310" name="VPC_REPLACE_MODE_CNTL" type="a6xx_vpc_replace_mode_cntl" variants="A8XX-" usage="cmd"/>
 
+	<bitset name="a7xx_vpc_pa_cntl" inline="yes">
+		<bitfield name="NUMTOTALPAVAR" low="0" high="7" type="uint"/>
+		<bitfield name="STARTVARYID4PA" low="8" high="15" type="uint"/>
+		<bitfield name="VPCPAFETCHEN" pos="16" type="boolean"/>
+	</bitset>
+
+	<reg32 offset="0x9237" name="VPC_PA_CNTL" type="a7xx_vpc_pa_cntl" variants="A7XX" usage="cmd"/>
+	<reg32 offset="0x9311" name="VPC_PA_CNTL" type="a7xx_vpc_pa_cntl" variants="A8XX-" usage="cmd"/>
+
+	<reg32 offset="0x923b" name="VPC_PA_BUFFER_STRIDE" type="uint" variants="A7XX" usage="cmd"/>
+	<reg32 offset="0x927b" name="VPC_PA_BUFFER_STRIDE" type="uint" variants="A8XX-" usage="cmd"/>
+
 	<reg32 offset="0x9300" name="VPC_ROTATION_CNTL" low="0" high="2" variants="A6XX-A7XX" usage="cmd"/>
 	<reg32 offset="0x9312" name="VPC_ROTATION_CNTL" low="0" high="2" variants="A8XX-" usage="cmd"/>
 
@@ -3193,6 +3215,15 @@ by a particular renderpass/blit.
 		<!-- for fixed-function (i.e. no GS) gl_PrimitiveID in FS -->
 		<bitfield name="PRIMIDLOC" low="8" high="15" type="uint"/>
 		<bitfield name="VARYING" pos="16" type="boolean"/>
+		<bitfield name="BARYCOORD" pos="17" type="boolean">
+			<doc>
+				Undocumented (a8xx), meaning inferred: set when the FS reads
+				gl_BaryCoordEXT. The hardware then appears to write the
+				barycentric coordinates of the fragment into the three
+				varying locations at the FS barycentric base, which the
+				VS output stride reserves.
+			</doc>
+		</bitfield>
 		<bitfield name="VIEWIDLOC" low="24" high="31" type="uint">
 			<doc>
 				This VPC location will be overwritten with
@@ -3252,11 +3283,17 @@ by a particular renderpass/blit.
 	<reg32 offset="0x9b09" name="PC_ATTR_BUF_GMEM_SIZE" variants="A7XX" type="uint" usage="cmd"/>
 	<reg32 offset="0x9b16" name="PC_ATTR_BUF_GMEM_SIZE" variants="A8XX-" type="uint" usage="cmd"/>
 
+	<bitset name="a7xx_pc_pa_cntl" inline="yes">
+		<bitfield name="MESH_PRIMIDEN" pos="0" type="boolean"/>
+	</bitset>
+	<reg32 offset="0x9b0a" name="PC_PA_CNTL" variants="A7XX" type="a7xx_pc_pa_cntl" usage="cmd"/>
+	<reg32 offset="0x9b07" name="PC_PA_CNTL" variants="A8XX-" type="a7xx_pc_pa_cntl" usage="cmd"/>
+
 	<reg32 offset="0x9b17" name="PC_POS_BUF_GMEM_SIZE" variants="A8XX-" type="uint" usage="cmd"/>
 	<reg32 offset="0x9b18" name="PC_BV_POS_BUF_GMEM_SIZE" variants="A8XX-" type="uint" usage="cmd"/>
 
-	<reg32 offset="0x930a" name="VPC_UNKNOWN_CNTL" variants="A7XX" usage="draw"/>
-	<reg32 offset="0x9313" name="VPC_UNKNOWN_CNTL" variants="A8XX-" usage="draw"/>
+	<reg32 offset="0x930a" name="VPC_MESH_CNTL" type="a7xx_pc_mesh_cntl" variants="A7XX" usage="draw"/>
+	<reg32 offset="0x9313" name="VPC_MESH_CNTL" type="a7xx_pc_mesh_cntl" variants="A8XX-" usage="draw"/>
 
 	<reg32 offset="0x9e17" name="PC_UNKNOWN_9E17" variants="A8XX-" usage="draw"/>
 
@@ -3592,6 +3629,15 @@ by a particular renderpass/blit.
 		<bitfield name="INSTANCE" pos="1" type="boolean"/>
 	</reg32>
 
+	<reg32 offset="0xa00a" name="VFD_CNTL_DRAW_PARAMS" variants="A8XX-" usage="draw">
+		<!-- registers that receive the draw parameters filled in by
+		     CP_DRAW_INDIRECT_MULTI -->
+		<bitfield name="REGID4DRAWID" low="0" high="7" type="a3xx_regid"/>
+		<bitfield name="REGID4BASEVERTEX" low="8" high="15" type="a3xx_regid"/>
+		<bitfield name="REGID4BASEINSTANCE" low="16" high="23" type="a3xx_regid"/>
+		<bitfield name="UNK24" low="24" high="31" type="a3xx_regid"/>
+	</reg32>
+
 	<reg32 offset="0xa00e" name="VFD_INDEX_OFFSET" usage="draw"/>
 	<reg32 offset="0xa00f" name="VFD_INSTANCE_START_OFFSET" usage="draw"/>
 	<array offset="0xa010" name="VFD_VERTEX_BUFFER" stride="4" length="32" usage="draw">
@@ -3822,6 +3868,16 @@ by a particular renderpass/blit.
 	<bitset name="a8xx_sp_xs_hysteresis" inline="yes">
 		<doc>UMD needs to write in some cases</doc>
 		<!-- seen 0x400, 0xc00, 0x1000, 0x1c00, 0x1000, 0x2000, 0x3000 -->
+		<!--
+			Undocumented, meaning inferred. 0x100 is always set for
+			the FS, PER_VERTEX and BARYCOORD as below.
+		-->
+		<bitfield name="PER_VERTEX" pos="10" type="boolean">
+			<doc>FS reads per-vertex inputs with ldlv</doc>
+		</bitfield>
+		<bitfield name="BARYCOORD" pos="13" type="boolean">
+			<doc>FS reads gl_BaryCoordEXT or per-vertex inputs</doc>
+		</bitfield>
 	</bitset>
 
 	<reg32 offset="0xa81b" name="SP_VS_PROGRAM_COUNTER_OFFSET" type="uint" usage="draw"/>
@@ -4727,8 +4783,9 @@ by a particular renderpass/blit.
 	<reg32 offset="0xa9c6" name="SP_PS_WAVE_CNTL" variants="A8XX-" usage="draw">
 		<bitfield name="VARYINGS" pos="1" type="boolean"/>
 	</reg32>
-	<reg32 offset="0xa9c7" name="SP_LB_PARAM_LIMIT" low="0" high="2" variants="A7XX-" usage="draw">
-		<bitfield name="PRIMALLOCTHRESHOLD" low="0" high="2" type="uint"/>
+	<reg32 offset="0xa9c7" name="SP_LB_PARAM_LIMIT" low="0" high="3" variants="A7XX-" usage="draw">
+		<!-- A8XX programs 15 here and in RB_LB_PARAM_LIMIT. -->
+		<bitfield name="PRIMALLOCTHRESHOLD" low="0" high="3" type="uint"/>
 	</reg32>
 	<reg32 offset="0xa9c8" name="SP_REG_PROG_ID_0" variants="A7XX-" usage="draw">
 		<bitfield name="FACEREGID" low="0" high="7" type="a3xx_regid"/>
@@ -4743,13 +4800,7 @@ by a particular renderpass/blit.
 	<reg32 offset="0xa9cd" name="SP_CS_CONST_CONFIG" type="a6xx_xs_const_config" variants="A7XX-" usage="compute"/>
 
 	<!-- TODO: what does KERNELDIM do exactly (blob sets it differently from turnip) -->
-	<reg32 offset="0xb990" name="SP_CS_NDRANGE_0" variants="A6XX" usage="compute">
-		<bitfield name="KERNELDIM" low="0" high="1" type="uint"/>
-		<!-- localsize is value minus one: -->
-		<bitfield name="LOCALSIZEX" low="2" high="11" type="uint"/>
-		<bitfield name="LOCALSIZEY" low="12" high="21" type="uint"/>
-		<bitfield name="LOCALSIZEZ" low="22" high="31" type="uint"/>
-	</reg32>
+	<reg32 offset="0xb990" name="SP_CS_NDRANGE_0" variants="A6XX" type="a6xx_sp_cs_ndrange_0" usage="compute"/>
 	<reg32 offset="0xb991" name="SP_CS_NDRANGE_1" variants="A6XX" usage="compute">
 		<bitfield name="GLOBALSIZE_X" low="0" high="31" type="uint"/>
 	</reg32>
@@ -4795,13 +4846,7 @@ by a particular renderpass/blit.
 	<reg32 offset="0xb99b" name="SP_CS_KERNEL_GROUP_Z" variants="A6XX" usage="compute"/>
 
 	<!-- TODO: what does KERNELDIM do exactly (blob sets it differently from turnip) -->
-	<reg32 offset="0xa9d4" name="SP_CS_NDRANGE_0" variants="A7XX-" usage="compute">
-		<bitfield name="KERNELDIM" low="0" high="1" type="uint"/>
-		<!-- localsize is value minus one: -->
-		<bitfield name="LOCALSIZEX" low="2" high="11" type="uint"/>
-		<bitfield name="LOCALSIZEY" low="12" high="21" type="uint"/>
-		<bitfield name="LOCALSIZEZ" low="22" high="31" type="uint"/>
-	</reg32>
+	<reg32 offset="0xa9d4" name="SP_CS_NDRANGE_0" variants="A7XX-" type="a6xx_sp_cs_ndrange_0" usage="compute"/>
 	<reg32 offset="0xa9d5" name="SP_CS_NDRANGE_1" variants="A7XX-" usage="compute">
 		<bitfield name="GLOBALSIZE_X" low="0" high="31" type="uint"/>
 	</reg32>

@@ -105,6 +105,9 @@ def declare_options():
         B("tu_restrict_subgroup_size_64", False,
           "Restrict subgroup size to 64 (instead of a max of 128) to work around games assuming desktop GPU 32/64 sizes",
           c_name="restrict_subgroup_size_64"),
+        B("tu_advertise_wave32_compat", False,
+          "Report a minimum subgroup size of 32 and run shaders requiring it with each half of a 64-wide wave as one subgroup, for D3D12 games that use Wave32",
+          c_name="advertise_wave32_compat"),
         B("tu_emulate_second_queue", False,
           "Provide a second queue for applications that require it, like the Android framework",
           c_name="emulate_second_queue"),
@@ -116,16 +119,33 @@ def declare_options():
           "Override compute shader version to force recompilation when TU_BUILD_ID_OVERRIDE is enabled.",
           c_name="override_compute_shader_version"),
 
+        B("tu_disable_mesh_shader", False,
+          "Disable mesh and task shaders for applications requiring the ordinary graphics path",
+          c_name="disable_mesh_shader"),
+        B("tu_compute_mesh_shader", False,
+          "Execute mesh and task shaders through compute and generated vertex stages",
+          c_name="compute_mesh_shader"),
+
         B("tu_enable_texel_buffer_emulation", False,
           "Emulate texel buffers to allow a higher limit for elements that is in line with what some D3D12 games expect",
           c_name="enable_texel_buffer_emulation"),
         B("tu_enable_ssbo_emulation", False,
           "Emulate SSBOs to allow a higher limit for elements that is in line with what some D3D12 games expect",
           c_name="enable_ssbo_emulation"),
+        B("tu_legacy_minprecision_compat", False,
+          "Hide shaderFloat16 and VK_EXT_descriptor_buffer, and on A7XX also enable SSBO emulation, for games that need them unavailable. A6XX/A7XX only",
+          c_name="legacy_minprecision_compat"),
 
         B("tu_disable_conservative_fdm_binning", False,
           "Don't enable conservative rasterization during binning of a renderpass with FDM, for non-identity FDM tiles may result in tiny see-through gaps in the geometry in places with dense geometry. Improves performance up to 4% on A7XX.",
           c_name="disable_conservative_fdm_binning"),
+        B("tu_split_indexed_draws", False,
+          "Split safe indexed draws on GPUs requiring the indexed-draw hang workaround",
+          c_name="split_indexed_draws"),
+
+        B("tu_sync_renderpass_cache", False,
+          "Clean UCHE and wait for idle before the CCU setup at the start of each render pass on A8XX",
+          c_name="sync_renderpass_cache"),
     ]
 
     features_options = []

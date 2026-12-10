@@ -66,6 +66,7 @@
 #include "vk_pipeline_cache.h"
 #include "vk_queue.h"
 #include "vk_sync.h"
+#include "vk_sync_binary.h"
 #include "vk_sync_timeline.h"
 #include "wsi_common.h"
 
@@ -126,6 +127,19 @@
 
 #define A6XX_TEX_SAMP_DWORDS 4
 
+/* Size of the sysmem buffer of native mesh draws, which holds the index,
+ * visibility, task payload, mesh count and primitive count buffers.
+ */
+#define TU_MESH_SYSMEM_BUFFER_SIZE 0x2073000
+
+/* Native mesh draws write their varyings to GMEM below this offset. */
+#define TU8_MESH_GMEM_END 0x1068000
+
+/* Number of vec4 consts at the start of the const file of task and mesh
+ * shaders that the AQE writes.
+ */
+#define TU_MESH_AQE_CONST_VEC4 9
+
 /* We sample the fragment density map on the CPU, so technically the
  * minimum/maximum texel size is arbitrary. However sizes smaller than the
  * minimum tile width alignment of 32 are likely pointless, so we use that as
@@ -160,6 +174,9 @@ enum tu_predicate_bit {
    TU_PREDICATE_SUBSAMPLED_NO_FAST_STORE = 7,
    TU_PREDICATE_NON_SUBSAMPLED_FAST_STORE = 8,
    TU_PREDICATE_NON_SUBSAMPLED_NO_FAST_STORE = 9,
+   TU_PREDICATE_MESH_TASK = 10,
+   TU_PREDICATE_MESH = 11,
+   TU_PREDICATE_DGC_SEQUENCE = 12,
 };
 
 /* Onchip timestamp register layout. */
@@ -187,7 +204,6 @@ struct tu_rect2d_float {
    float x_start, y_start;
    float x_end, y_end;
 };
-
 
 #define TU_GENX(FUNC_NAME) FD_GENX(FUNC_NAME)
 

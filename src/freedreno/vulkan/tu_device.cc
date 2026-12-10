@@ -95,6 +95,9 @@ tu_physical_device_compiler_options_init(struct tu_physical_device *device,
    if (device->info->props.max_storage_buffer_range_bytes < TU_D3D12_MAX_STORAGE_BUFFER_RANGE_BYTES) {
       assert(fd_dev_gen(&device->dev_id) <= 7);
       device->compiler_options.enable_ssbo_emulation = instance->drirc.misc.enable_ssbo_emulation;
+      if (fd_dev_gen(&device->dev_id) == 7 &&
+          instance->drirc.misc.legacy_minprecision_compat)
+         device->compiler_options.enable_ssbo_emulation = true;
    }
 
    device->compiler_options.allow_oob_indirect_ubo_loads =
@@ -130,6 +133,14 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
    _mesa_blake3_update(&ctx, &device->uche_trap_base, sizeof(device->uche_trap_base));
    _mesa_blake3_update(&ctx, &device->compiler_options,
                        sizeof(device->compiler_options));
+
+   /* Task and mesh shaders compile differently for each mesh shader path,
+    * so cached shaders must not be shared between them.
+    */
+   static const char mesh_layout_salt[] = "tu-mesh-v1";
+   _mesa_blake3_update(&ctx, mesh_layout_salt, strlen(mesh_layout_salt));
+   _mesa_blake3_update(&ctx, &device->mesh_shader_mode,
+                       sizeof(device->mesh_shader_mode));
    _mesa_blake3_final(&ctx, blake3);
 
    memcpy(uuid, blake3, VK_UUID_SIZE);
@@ -199,11 +210,65 @@ is_kgsl(struct tu_instance *instance)
    return strcmp(instance->knl->name, "kgsl") == 0;
 }
 
+/* Mesh and task shaders are only exposed on A8XX. The native path keeps the
+ * mesh output in GMEM and needs at least 18 MiB of it. The compute path is
+ * opt-in through tu_compute_mesh_shader and needs 32 KiB of shared memory
+ * for the emulated stages.
+ */
+static enum tu_mesh_shader_mode
+tu_choose_mesh_shader_mode(struct tu_physical_device *device)
+{
+   struct tu_instance *instance = device->instance;
+
+   if (instance->drirc.misc.disable_mesh_shader || device->info->chip < 8)
+      return TU_MESH_SHADER_NONE;
+
+   if (instance->drirc.misc.compute_mesh_shader) {
+      return device->info->cs_shared_mem_size >= 32 * 1024 ?
+         TU_MESH_SHADER_COMPUTE : TU_MESH_SHADER_NONE;
+   }
+
+   /* The DRM backends ask the kernel whether the AQE is enabled; on KGSL
+    * the GMEM size is the only requirement.
+    */
+   if (device->gmem_size >= 18 * 1024 * 1024 &&
+       (is_kgsl(instance) || device->has_aqe))
+      return TU_MESH_SHADER_NATIVE;
+
+   return TU_MESH_SHADER_NONE;
+}
+
 static uint32_t
 tu_subgroup_size(const struct tu_physical_device *device)
 {
    return device->info->threadsize_base *
           (device->expose_double_threadsize ? 2 : 1);
+}
+
+/* tu_legacy_minprecision_compat: hide 16-bit float shader math and
+ * descriptor buffers on A6XX/A7XX for games that need them unavailable.
+ */
+static bool
+tu_legacy_minprecision_compat(const struct tu_physical_device *device)
+{
+   return device->instance->drirc.misc.legacy_minprecision_compat &&
+          (fd_dev_gen(&device->dev_id) == 6 ||
+           fd_dev_gen(&device->dev_id) == 7);
+}
+
+/* The cooperative matrix lowering assumes one 64-wide wave per subgroup. */
+static bool
+tu_has_cooperative_matrix(const struct tu_physical_device *device)
+{
+   return device->info->threadsize_base == 64 &&
+          !device->expose_double_threadsize;
+}
+
+/* Device-generated commands are experimental and only wired up for a8xx. */
+static bool
+tu_has_device_generated_commands(const struct tu_physical_device *device)
+{
+   return device->info->chip >= 8 && TU_DEBUG(DGC);
 }
 
 static void
@@ -229,7 +294,9 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_buffer_device_address = true,
       .KHR_calibrated_timestamps = has_calibrated_timestamps,
       .KHR_compute_shader_derivatives = true,
+      .KHR_cooperative_matrix = tu_has_cooperative_matrix(device),
       .KHR_copy_commands2 = true,
+      .KHR_copy_memory_indirect = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
       .KHR_deferred_host_operations = true,
@@ -248,6 +315,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_external_semaphore = true,
       .KHR_external_semaphore_fd = true,
       .KHR_format_feature_flags2 = true,
+      .KHR_fragment_shader_barycentric = device->info->chip >= 8,
       .KHR_fragment_shading_rate = device->info->props.has_attachment_shading_rate,
       .KHR_get_memory_requirements2 = true,
       .KHR_global_priority = true,
@@ -269,6 +337,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_maintenance7 = true,
       .KHR_maintenance8 = true,
       .KHR_maintenance9 = true,
+      .KHR_maintenance10 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_performance_query = (TU_DEBUG(PERFC) || TU_DEBUG(PERFCRAW)) && device->is_perf_cntr_selectable,
@@ -304,6 +373,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_shader_subgroup_rotate = true,
       .KHR_shader_subgroup_uniform_control_flow = true,
       .KHR_shader_terminate_invocation = true,
+      .KHR_shader_untyped_pointers = true,
       .KHR_spirv_1_4 = true,
       .KHR_storage_buffer_storage_class = true,
 #ifdef TU_USE_WSI_PLATFORM
@@ -322,6 +392,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_zero_initialize_workgroup_memory = true,
 
       .EXT_4444_formats = true,
+      .EXT_astc_decode_mode = device->info->chip >= 8,
       .EXT_attachment_feedback_loop_dynamic_state = true,
       .EXT_attachment_feedback_loop_layout = true,
       .EXT_border_color_swizzle = true,
@@ -336,9 +407,11 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_depth_clamp_zero_one = true,
       .EXT_depth_clip_control = true,
       .EXT_depth_clip_enable = true,
+      .EXT_depth_range_unrestricted = true,
       .EXT_descriptor_buffer = true,
       .EXT_descriptor_indexing = true,
       .EXT_device_address_binding_report = true,
+      .EXT_device_generated_commands = tu_has_device_generated_commands(device),
       .EXT_device_memory_report = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = true,
@@ -348,9 +421,12 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_dma_buf = true,
+      .EXT_external_memory_host = device->has_host_ptr_import,
       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
       .EXT_fragment_density_map = true,
       .EXT_fragment_density_map_offset = true,
+      .EXT_fragment_shader_interlock = device->info->chip >= 8,
+      .EXT_frame_boundary = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -373,6 +449,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
       .EXT_memory_budget = true,
+      .EXT_mesh_shader = device->mesh_shader_mode != TU_MESH_SHADER_NONE,
       .EXT_multi_draw = true,
       .EXT_multisampled_render_to_single_sampled = true,
       .EXT_mutable_descriptor_type = true,
@@ -445,6 +522,9 @@ get_device_extensions(const struct tu_physical_device *device,
       .VALVE_fragment_density_map_layered = device->info->props.has_hw_multiview,
       .VALVE_mutable_descriptor_type = true,
    } };
+
+   if (tu_legacy_minprecision_compat(device))
+      ext->EXT_descriptor_buffer = false;
 }
 
 static void
@@ -611,8 +691,20 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->computeDerivativeGroupQuads = pdevice->info->chip >= 7;
    features->computeDerivativeGroupLinear = true;
 
+   /* VK_KHR_cooperative_matrix */
+   features->cooperativeMatrix = tu_has_cooperative_matrix(pdevice);
+   features->cooperativeMatrixRobustBufferAccess =
+      tu_has_cooperative_matrix(pdevice);
+
+   /* VK_KHR_copy_memory_indirect */
+   features->indirectMemoryCopy = true;
+   features->indirectMemoryToImageCopy = true;
+
    /* VK_KHR_dynamic_rendering_local_read */
    features->dynamicRenderingLocalRead = true;
+
+   /* VK_KHR_fragment_shader_barycentric */
+   features->fragmentShaderBarycentric = pdevice->info->chip >= 8;
 
    /* VK_KHR_fragment_shading_rate */
    features->pipelineFragmentShadingRate = pdevice->info->props.has_attachment_shading_rate;
@@ -648,6 +740,9 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* VK_KHR_maintenance9 */
    features->maintenance9 = true;
 
+   /* VK_KHR_maintenance10 */
+   features->maintenance10 = true;
+
    /* VK_KHR_performance_query */
    features->performanceCounterQueryPools = true;
    features->performanceCounterMultipleQueryPools = false;
@@ -681,6 +776,9 @@ tu_get_features(struct tu_physical_device *pdevice,
 
    /* VK_KHR_shader_subgroup_uniform_control_flow */
    features->shaderSubgroupUniformControlFlow = true;
+
+   /* VK_KHR_shader_untyped_pointers */
+   features->shaderUntypedPointers = true;
 
    /* VK_KHR_vertex_attribute_divisor */
    features->vertexAttributeInstanceRateDivisor = true;
@@ -735,6 +833,14 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->descriptorBufferImageLayoutIgnored = true;
    features->descriptorBufferPushDescriptors = true;
 
+   if (tu_legacy_minprecision_compat(pdevice)) {
+      features->shaderFloat16 = false;
+      features->descriptorBuffer = false;
+      features->descriptorBufferCaptureReplay = false;
+      features->descriptorBufferImageLayoutIgnored = false;
+      features->descriptorBufferPushDescriptors = false;
+   }
+
    /* VK_EXT_device_address_binding_report */
    features->reportAddressBinding = true;
 
@@ -784,6 +890,22 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->extendedDynamicState3CoverageReductionMode = false;
    features->extendedDynamicState3RepresentativeFragmentTestEnable = false;
    features->extendedDynamicState3ColorBlendAdvanced = false;
+
+   /* VK_EXT_fragment_shader_interlock */
+   features->fragmentShaderSampleInterlock = pdevice->info->chip >= 8;
+   features->fragmentShaderPixelInterlock = pdevice->info->chip >= 8;
+   features->fragmentShaderShadingRateInterlock = pdevice->info->chip >= 8;
+
+   /* VK_EXT_device_generated_commands */
+   features->deviceGeneratedCommands =
+      tu_has_device_generated_commands(pdevice);
+   features->dynamicGeneratedPipelineLayout = false;
+
+   /* VK_EXT_frame_boundary */
+   features->frameBoundary = true;
+
+   /* VK_EXT_astc_decode_mode */
+   features->decodeModeSharedExponent = false;
 
    /* VK_EXT_fragment_density_map */
    features->fragmentDensityMap = true;
@@ -970,6 +1092,17 @@ tu_get_features(struct tu_physical_device *pdevice,
 
    /* VALVE_buffer_device_address_allocation_alignment */
    features->bufferDeviceAddressAllocationAlignment = true;
+
+   /* VK_EXT_mesh_shader */
+   features->meshShader = pdevice->mesh_shader_mode != TU_MESH_SHADER_NONE;
+   features->taskShader = pdevice->mesh_shader_mode != TU_MESH_SHADER_NONE;
+   features->multiviewMeshShader =
+      pdevice->mesh_shader_mode == TU_MESH_SHADER_NATIVE;
+   features->primitiveFragmentShadingRateMeshShader =
+      pdevice->mesh_shader_mode == TU_MESH_SHADER_NATIVE &&
+      pdevice->info->props.has_primitive_shading_rate;
+   features->meshShaderQueries =
+      pdevice->mesh_shader_mode == TU_MESH_SHADER_NATIVE;
 }
 
 static void
@@ -993,6 +1126,10 @@ tu_get_physical_device_properties_1_1(struct tu_physical_device *pdevice,
                                     VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR |
                                     VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
                                     VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+   if (pdevice->mesh_shader_mode == TU_MESH_SHADER_COMPUTE) {
+      p->subgroupSupportedStages |=
+         VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
+   }
    if (pdevice->info->props.has_getfiberid) {
       p->subgroupSupportedStages |= VK_SHADER_STAGE_ALL_GRAPHICS;
       p->subgroupSupportedOperations |= VK_SUBGROUP_FEATURE_QUAD_BIT;
@@ -1103,6 +1240,12 @@ tu_get_physical_device_properties_1_2(struct tu_physical_device *pdevice,
    p->supportedStencilResolveModes  =
       VK_RESOLVE_MODE_SAMPLE_ZERO_BIT |
       VK_RESOLVE_MODE_CUSTOM_BIT_EXT;
+   if (pdevice->info->chip >= A8XX) {
+      p->supportedDepthResolveModes |= VK_RESOLVE_MODE_AVERAGE_BIT |
+                                       VK_RESOLVE_MODE_MIN_BIT |
+                                       VK_RESOLVE_MODE_MAX_BIT;
+      p->supportedStencilResolveModes |= VK_RESOLVE_MODE_MIN_BIT;
+   }
    p->independentResolveNone  = false;
    p->independentResolve      = false;
 
@@ -1118,9 +1261,21 @@ static void
 tu_get_physical_device_properties_1_3(struct tu_physical_device *pdevice,
                                       struct vk_properties *p)
 {
+   const bool wave32 = pdevice->instance->drirc.misc.advertise_wave32_compat;
+
    p->minSubgroupSize = pdevice->info->threadsize_base;
    p->maxSubgroupSize = tu_subgroup_size(pdevice);
    p->maxComputeWorkgroupSubgroups = pdevice->info->max_wg_waves;
+   /* Some D3D12 games need a subgroup size of 32. With a 64-wide base wave,
+    * such shaders run with each half of a wave as one subgroup, see
+    * tu_shader_key_subgroup_size(), which also doubles the number of
+    * subgroups a workgroup can have.
+    */
+   if (wave32) {
+      p->minSubgroupSize = MIN2(p->minSubgroupSize, 32);
+      if (pdevice->info->threadsize_base == 64)
+         p->maxComputeWorkgroupSubgroups *= 2;
+   }
    /* Only compute and fragment shaders can run with a doubled wave size, the
     * geometry stages always run at threadsize_base.  So when we expose more
     * than one possible subgroup size we can't honor a required subgroup size
@@ -1130,6 +1285,13 @@ tu_get_physical_device_properties_1_3(struct tu_physical_device *pdevice,
       p->minSubgroupSize == p->maxSubgroupSize
          ? VK_SHADER_STAGE_ALL
          : (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+   /* The compute path runs task and mesh shaders as compute shaders, so they
+    * can take a required subgroup size like compute.
+    */
+   if (pdevice->instance->drirc.misc.compute_mesh_shader) {
+      p->requiredSubgroupSizeStages |=
+         VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
+   }
 
    p->maxInlineUniformBlockSize = MAX_INLINE_UBO_RANGE;
    p->maxPerStageDescriptorInlineUniformBlocks = MAX_INLINE_UBOS;
@@ -1359,7 +1521,35 @@ tu_get_properties(struct tu_physical_device *pdevice,
    tu_get_physical_device_properties_1_3(pdevice, props);
 
    /* VK_KHR_compute_shader_derivatives */
-   props->meshAndTaskShaderDerivatives = false;
+   props->meshAndTaskShaderDerivatives = pdevice->info->chip >= 8;
+
+   /* VK_KHR_cooperative_matrix */
+   props->cooperativeMatrixSupportedStages =
+      tu_has_cooperative_matrix(pdevice) ? VK_SHADER_STAGE_COMPUTE_BIT : 0;
+
+   /* VK_KHR_copy_memory_indirect */
+   props->supportedQueues = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+                            VK_QUEUE_TRANSFER_BIT;
+
+   /* VK_KHR_fragment_shader_barycentric */
+   props->triStripVertexOrderIndependentOfProvokingVertex = false;
+
+   /* VK_EXT_device_generated_commands */
+   props->maxIndirectPipelineCount = 0;
+   props->maxIndirectShaderObjectCount = 0;
+   props->maxIndirectSequenceCount = 1 << 20;
+   props->maxIndirectCommandsTokenCount = 128;
+   props->maxIndirectCommandsTokenOffset = 4095;
+   props->maxIndirectCommandsIndirectStride = 4096;
+   props->supportedIndirectCommandsInputModes =
+      VK_INDIRECT_COMMANDS_INPUT_MODE_VULKAN_INDEX_BUFFER_EXT |
+      VK_INDIRECT_COMMANDS_INPUT_MODE_DXGI_INDEX_BUFFER_EXT;
+   props->supportedIndirectCommandsShaderStages =
+      VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT;
+   props->supportedIndirectCommandsShaderStagesPipelineBinding = 0;
+   props->supportedIndirectCommandsShaderStagesShaderBinding = 0;
+   props->deviceGeneratedCommandsTransformFeedback = false;
+   props->deviceGeneratedCommandsMultiDrawIndirectCount = false;
 
    /* VK_KHR_fragment_shading_rate */
    if (pdevice->info->props.has_attachment_shading_rate) {
@@ -1385,7 +1575,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->fragmentShadingRateWithSampleMask = true;
    props->fragmentShadingRateWithShaderSampleMask = true;
    props->fragmentShadingRateWithConservativeRasterization = true;
-   props->fragmentShadingRateWithFragmentShaderInterlock = false;
+   props->fragmentShadingRateWithFragmentShaderInterlock =
+      pdevice->info->chip >= 8;
    props->fragmentShadingRateWithCustomSampleLocations = true;
    props->fragmentShadingRateStrictMultiplyCombiner = true;
 
@@ -1461,6 +1652,9 @@ tu_get_properties(struct tu_physical_device *pdevice,
    /* VK_EXT_map_memory_placed */
    os_get_page_size(&os_page_size);
    props->minPlacedMemoryMapAlignment = os_page_size;
+
+   /* VK_EXT_external_memory_host */
+   props->minImportedHostPointerAlignment = os_page_size;
 
    /* VK_EXT_multi_draw */
    props->maxMultiDrawCount = 2048;
@@ -1565,6 +1759,11 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->defaultVertexAttributeValue =
       VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ZERO_KHR;
 
+   /* VK_KHR_maintenance10 */
+   props->rgba4OpaqueBlackSwizzled = true;
+   props->resolveSrgbFormatAppliesTransferFunction = pdevice->info->chip >= A8XX;
+   props->resolveSrgbFormatSupportsTransferFunctionControl = true;
+
    /* VK_EXT_host_image_copy */
 
    /* We don't use the layouts ATM so just report all layouts from
@@ -1651,8 +1850,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
    };
 
    /* VK_VALVE_fragment_density_map_layered */
-   props->maxFragmentDensityMapLayers =
-      pdevice->info->props.has_hw_multiview ? MAX_VIEWS : 1;
+   props->maxFragmentDensityMapLayers = MAX_VIEWS;
 
    /* VK_QCOM_image_processing */
    props->maxWeightFilterPhases = 1024;
@@ -1677,6 +1875,49 @@ tu_get_properties(struct tu_physical_device *pdevice,
     * larger alignments anyway.
     */
    props->maxBufferDeviceAddressAllocationAlignment = 1 << 20;
+
+   /* VK_EXT_mesh_shader */
+   bool compute_mesh = pdevice->mesh_shader_mode == TU_MESH_SHADER_COMPUTE;
+   props->maxTaskWorkGroupTotalCount = 1u << 22;
+   props->maxTaskWorkGroupCount[0] =
+      props->maxTaskWorkGroupCount[1] =
+      props->maxTaskWorkGroupCount[2] = 65535;
+   props->maxTaskWorkGroupInvocations = compute_mesh ? 128 : 1024;
+   props->maxTaskWorkGroupSize[0] =
+      props->maxTaskWorkGroupSize[1] =
+      props->maxTaskWorkGroupSize[2] = compute_mesh ? 128 : 1024;
+   /* This limit is arbitrary, but too-large task payloads will not perform well since it will limit occupancy. */
+   props->maxTaskPayloadSize = 16384;
+   props->maxTaskSharedMemorySize = 32768;
+   props->maxTaskPayloadAndSharedMemorySize = compute_mesh ? 32768 : 49152;
+   /* Limited so that we can use 24-bit multiplies in the task shader. */
+   props->maxMeshWorkGroupTotalCount = 1u << 22;
+   /* This is limited since the mesh shader workgroup count from the task shader is 16 bits per component. */
+   props->maxMeshWorkGroupCount[0] =
+      props->maxMeshWorkGroupCount[1] =
+      props->maxMeshWorkGroupCount[2] = 65535;
+   props->maxMeshWorkGroupInvocations = compute_mesh ? 128 : 256;
+   props->maxMeshWorkGroupSize[0] =
+      props->maxMeshWorkGroupSize[1] =
+      props->maxMeshWorkGroupSize[2] = compute_mesh ? 128 : 256;
+   props->maxMeshSharedMemorySize = 28672;
+   props->maxMeshPayloadAndSharedMemorySize = compute_mesh ? 16384 + 28672 : 28672;
+   /* The actual limit is determined by what will fit in GMEM, but larger sizes will lead to terrible performance. */
+   props->maxMeshOutputMemorySize = 32768;
+   props->maxMeshPayloadAndOutputMemorySize = 16384 + 32768;
+   props->maxMeshOutputComponents = 128;
+   props->maxMeshOutputVertices = 256;
+   props->maxMeshOutputPrimitives = 256; /* limited by max size of meshlet visibility stream */
+   props->maxMeshOutputLayers = compute_mesh ? 8 : 256;
+   props->maxMeshMultiviewViewCount = compute_mesh ? 1 : 6;
+   props->meshOutputPerVertexGranularity = compute_mesh ? 1 : 32;
+   props->meshOutputPerPrimitiveGranularity = compute_mesh ? 1 : 32;
+   props->maxPreferredTaskWorkGroupInvocations = compute_mesh ? 64 : 1024;
+   props->maxPreferredMeshWorkGroupInvocations = compute_mesh ? 128 : 256;
+   props->prefersLocalInvocationVertexOutput = compute_mesh;
+   props->prefersLocalInvocationPrimitiveOutput = compute_mesh;
+   props->prefersCompactVertexOutput = compute_mesh;
+   props->prefersCompactPrimitiveOutput = compute_mesh;
 }
 
 static const struct vk_pipeline_cache_object_ops *const cache_import_ops[] = {
@@ -1780,6 +2021,8 @@ tu_physical_device_init(struct tu_physical_device *device,
    }
 
    tu_physical_device_compiler_options_init(device, instance);
+
+   device->mesh_shader_mode = tu_choose_mesh_shader_mode(device);
 
    if (tu_device_get_cache_uuid(device, device->cache_uuid)) {
       result = vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
@@ -2952,6 +3195,15 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    device->instance = physical_device->instance;
    device->physical_device = physical_device;
    device->device_idx = device->physical_device->device_count++;
+
+   {
+      const bool split_default =
+         physical_device->info->props.has_indexed_draw_split_quirk &&
+         physical_device->instance->drirc.misc.split_indexed_draws;
+      device->split_indexed_draws =
+         split_default && physical_device->info->chip >= A8XX;
+      device->indexed_draw_chunk = split_default ? 6144 : 1536;
+   }
    device->vm_bind_fence_fd = -1;
 
    result = tu_drm_device_init(device);
@@ -3151,6 +3403,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
 
    global = static_cast<struct tu6_global *>(device->global_bo->map);
    device->global_bo_map = global;
+   global->always_one = 1;
    tu_init_clear_blit_shaders(device);
 
    if (device->vk.enabled_features.accelerationStructure &&
@@ -3414,6 +3667,11 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    tu_destroy_empty_shaders(device);
 
+   if (device->mesh_setup)
+      vk_pipeline_cache_object_unref(&device->vk, &device->mesh_setup->base);
+   if (device->mesh_ring)
+      tu_bo_finish(device, device->mesh_ring);
+
    tu_destroy_dynamic_rendering(device);
 
    vk_meta_device_finish(&device->vk, &device->meta);
@@ -3455,6 +3713,9 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    if (device->null_accel_struct_bo)
       tu_bo_finish(device, device->null_accel_struct_bo);
+
+   if (device->mesh_bo)
+      tu_bo_finish(device, device->mesh_bo);
 
    list_for_each_entry_safe(struct tu_copy_timestamp_data, data,
                             &device->copy_timestamp_cs_pool, node)
@@ -3783,9 +4044,25 @@ tu_AllocateMemory(VkDevice _device,
    const VkImportMemoryFdInfoKHR *fd_info =
       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
 
+   const VkImportMemoryHostPointerInfoEXT *host_ptr_info =
+      vk_find_struct_const(pAllocateInfo->pNext,
+                           IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+
    const uint64_t alignment = mem->vk.alignment;
 
-   if (fd_info && fd_info->handleType) {
+   if (host_ptr_info && host_ptr_info->handleType) {
+      if (host_ptr_info->handleType !=
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+          !device->physical_device->has_host_ptr_import ||
+          (reinterpret_cast<uintptr_t>(host_ptr_info->pHostPointer) |
+           pAllocateInfo->allocationSize) % os_page_size) {
+         result = vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      } else {
+         result = tu_bo_init_host_ptr(device, &mem->bo,
+                                      pAllocateInfo->allocationSize,
+                                      host_ptr_info->pHostPointer);
+      }
+   } else if (fd_info && fd_info->handleType) {
       assert(fd_info->handleType ==
                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
              fd_info->handleType ==
@@ -4532,6 +4809,90 @@ tu_GetMemoryFdPropertiesKHR(VkDevice _device,
    pMemoryFdProperties->memoryTypeBits =
       (1 << device->physical_device->memory.non_lazy_type_count) - 1;
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetMemoryHostPointerPropertiesEXT(
+   VkDevice _device,
+   VkExternalMemoryHandleTypeFlagBits handleType,
+   const void *pHostPointer,
+   VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
+{
+   VK_FROM_HANDLE(tu_device, device, _device);
+   const struct tu_physical_device *pdevice = device->physical_device;
+
+   if (!pHostPointer || !pdevice->has_host_ptr_import ||
+       handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+       reinterpret_cast<uintptr_t>(pHostPointer) % os_page_size)
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   /* Imports are IO-coherent and CPU-cached, so only the cached coherent
+    * memory types can back them.
+    */
+   const VkMemoryPropertyFlags required =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+
+   uint32_t type_bits = 0;
+   for (uint32_t i = 0; i < pdevice->memory.type_count; i++) {
+      if ((pdevice->memory.types[i] & required) == required)
+         type_bits |= BITFIELD_BIT(i);
+   }
+
+   pMemoryHostPointerProperties->memoryTypeBits = type_bits;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+   VkPhysicalDevice physicalDevice,
+   uint32_t *pPropertyCount,
+   VkCooperativeMatrixPropertiesKHR *pProperties)
+{
+   VK_FROM_HANDLE(tu_physical_device, pdevice, physicalDevice);
+   VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixPropertiesKHR, out, pProperties,
+                          pPropertyCount);
+
+   if (!tu_has_cooperative_matrix(pdevice))
+      return vk_outarray_status(&out);
+
+   static const struct {
+      uint32_t k;
+      VkComponentTypeKHR ab_type;
+      VkComponentTypeKHR c_type;
+      bool saturating;
+   } configs[] = {
+      { 16, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, false },
+      { 16, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, false },
+      { 8, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, false },
+      { 32, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, true },
+      { 32, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, true },
+      { 32, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, false },
+      { 32, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, false },
+   };
+   static const uint32_t n_sizes[] = { 64, 32, 16 };
+
+   for (unsigned n = 0; n < ARRAY_SIZE(n_sizes); n++) {
+      for (unsigned i = 0; i < ARRAY_SIZE(configs); i++) {
+         vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
+            *p = (VkCooperativeMatrixPropertiesKHR) {
+               .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+               .MSize = 64,
+               .NSize = n_sizes[n],
+               .KSize = configs[i].k,
+               .AType = configs[i].ab_type,
+               .BType = configs[i].ab_type,
+               .CType = configs[i].c_type,
+               .ResultType = configs[i].c_type,
+               .saturatingAccumulation = configs[i].saturating,
+               .scope = VK_SCOPE_SUBGROUP_KHR,
+            };
+         }
+      }
+   }
+
+   return vk_outarray_status(&out);
 }
 
 VKAPI_ATTR void VKAPI_CALL

@@ -83,9 +83,11 @@ enum tu_cmd_dirty_bits
    TU_CMD_DIRTY_TCS = BIT(17),
    TU_CMD_DIRTY_VS = BIT(18),
    TU_CMD_DIRTY_RAST = BIT(19),
-
    /* all draw states were disabled and need to be re-enabled: */
-   TU_CMD_DIRTY_DRAW_STATE = BIT(20)
+   TU_CMD_DIRTY_DRAW_STATE = BIT(20),
+
+   TU_CMD_DIRTY_DYNAMIC_FEEDBACK = BIT(21),
+   TU_CMD_DIRTY_MESH = BIT(22),
 };
 
 /* There are only three cache domains we have to care about: the CCU, or
@@ -275,6 +277,8 @@ enum tu_cmd_flush_bits {
  */
 enum tu_cmd_ccu_state {
    TU_CMD_CCU_SYSMEM,
+   /* Sysmem rendering with GMEM space for native mesh draws. */
+   TU_CMD_CCU_SYSMEM_MESH,
    TU_CMD_CCU_GMEM,
    TU_CMD_CCU_UNKNOWN,
 };
@@ -320,6 +324,7 @@ struct tu_render_pass_state
 {
    bool xfb_used;
    bool has_tess;
+   bool has_mesh;
    bool has_prim_generated_query_in_rp;
    bool has_vtx_stats_query_in_rp;
    bool has_zpass_done_sample_count_write_in_rp;
@@ -494,7 +499,7 @@ struct tu_cmd_state
 {
    uint32_t dirty;
 
-   struct tu_shader *shaders[MESA_SHADER_STAGES];
+   struct tu_shader *shaders[MESA_SHADER_MESH_STAGES];
 
    const struct tu_program_state *program;
 
@@ -616,6 +621,12 @@ struct tu_cmd_state
    bool fdm_custom_resolve_subsampled;
 
    bool tessfactor_addr_set;
+
+   /* Mesh draws run their own compute shaders, so the bound compute pipeline
+    * state has to be emitted again before the next dispatch.
+    */
+   bool compute_program_stale;
+
    bool predication_active;
    bool msaa_disable;
    tu_lrz_blend_status lrz_blend_status;
@@ -643,6 +654,11 @@ struct tu_cmd_state
     * but they use the same {START,STOP}_PRIMITIVE_CTRS control.
     */
    uint32_t prim_counters_running;
+
+   /* Set once a pipeline statistics or primitives generated query has begun
+    * in this command buffer. Native mesh draws pass it to the AQE.
+    */
+   bool prim_queries_started;
 
    bool prim_generated_query_running_before_rp;
    bool vtx_stats_query_running_before_rp;
@@ -890,6 +906,17 @@ void tu_dispatch_unaligned(VkCommandBuffer commandBuffer,
 void tu_dispatch_unaligned_indirect(VkCommandBuffer commandBuffer,
                                     VkDeviceAddress size_addr);
 
+struct tu_saved_compute_state {
+   uint32_t push_constants[MAX_PUSH_CONSTANTS_SIZE / 4];
+   struct tu_shader *compute_shader;
+};
+
+void tu_save_compute_state(struct tu_cmd_buffer *cmd,
+                           struct tu_saved_compute_state *state);
+
+void tu_restore_compute_state(struct tu_cmd_buffer *cmd,
+                              struct tu_saved_compute_state *state);
+
 void tu_write_buffer_cp(VkCommandBuffer commandBuffer,
                         VkDeviceAddress addr,
                         void *data, uint32_t size);
@@ -946,6 +973,25 @@ void
 tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state);
 
 bool tu_enable_fdm_offset(struct tu_cmd_buffer *cmd);
+
+static inline VkImageAspectFlags
+tu_dynamic_input_attachment_feedback_aspects(struct tu_cmd_buffer *cmd, const struct tu_shader *fs, unsigned input_idx)
+{
+   if (!(fs->fs.dynamic_input_attachments_used & (1u << input_idx)))
+      return VK_IMAGE_ASPECT_NONE;
+
+   const struct tu_subpass *subpass = cmd->state.subpass;
+
+   /* TODO: Track input attachment usage across the secondaries and only take the feedback path if needed. */
+   if (!subpass->input_attachments)
+      return VK_IMAGE_ASPECT_FLAG_BITS_MAX_ENUM;
+
+   uint32_t a = subpass->input_attachments[input_idx].attachment;
+   if (a == VK_ATTACHMENT_UNUSED)
+      return VK_IMAGE_ASPECT_NONE;
+
+   return cmd->state.pass->attachments[a].assume_input_attachment_feedback;
+}
 
 typedef void (*tu_fdm_bin_apply_t)(struct tu_cmd_buffer *cmd,
                                    struct tu_cs *cs,
