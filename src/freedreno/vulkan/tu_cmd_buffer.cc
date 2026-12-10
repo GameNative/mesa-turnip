@@ -2469,9 +2469,15 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
                                             .texcoordroundmode = dev->instance->drirc.misc.use_tex_coord_round_nearest_even_mode
                                                ? COORD_ROUND_NEAREST_EVEN
                                                : COORD_TRUNCATE,
+                                            .arraycoordroundmode = dev->physical_device->info->props.tpl1_array_coord_round
+                                               ? ROUND_FLOAT_TO_INT
+                                               : COORD_TRUNCATE,
                                             .nearestmipsnap = CLAMP_ROUND_TRUNCATE,
                                             .destdatatypeoverride = true,
-                                            .clamp_disable = true));
+                                            .clamp_disable = true,
+                                            .unknown = dev->physical_device->info->props.tpl1_array_coord_round
+                                               ? (1u << 16)
+                                               : 0));
    tu_cs_emit_regs(cs, SP_REG_PROG_ID_3(CHIP, .dword = 0xfc));
 
    tu_cs_emit_write_reg(cs, REG_A6XX_VFD_RENDER_MODE, 0x00000000);

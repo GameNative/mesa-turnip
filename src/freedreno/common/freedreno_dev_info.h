@@ -612,6 +612,17 @@ struct fd_dev_info {
        * attachment must be rendered in sysmem.
        */
       bool msaa_8x_requires_sysmem;
+
+      /* Program TPL1_MODE_CNTL to round array coordinates to the nearest
+       * integer in the texture unit (ARRAYCOORDROUNDMODE = ROUND_FLOAT_TO_INT,
+       * plus bit 16, which is set together with it).
+       */
+      bool tpl1_array_coord_round;
+
+      /* The texture unit rounds array indices itself, so the compiler must
+       * not add 0.5 to them.
+       */
+      bool has_array_index_rounding;
    } props;
 
 #define FD_QUIRK(info, name) (info)->quirks.name

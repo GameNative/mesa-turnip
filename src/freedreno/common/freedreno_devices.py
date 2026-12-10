@@ -1777,7 +1777,9 @@ add_gpus([
     ], A6xxGPUInfo(
         CHIP.A8XX,
         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2, a8xx_vpc_cache_lg,
-         GPUProps(shading_rate_matches_vk = True)],
+         GPUProps(shading_rate_matches_vk = True,
+                  tpl1_array_coord_round = True,
+                  has_array_index_rounding = True)],
         num_ccu = 6,
         num_slices = 3,
         tile_align_w = 96,

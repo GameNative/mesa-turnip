@@ -378,7 +378,7 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
       compiler->levels_add_one = false;
       compiler->unminify_coords = false;
       compiler->txf_ms_with_isam = false;
-      compiler->array_index_add_half = true;
+      compiler->array_index_add_half = !dev_info->props.has_array_index_rounding;
       compiler->instr_align = 16;
       compiler->const_upload_unit = 4;
    } else {
