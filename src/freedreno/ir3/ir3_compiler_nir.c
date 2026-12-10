@@ -5253,7 +5253,7 @@ non_per_prim_inputs(struct ir3_context *ctx)
    const uint64_t per_prim_builtins =
       VARYING_BIT_VIEWPORT | VARYING_BIT_LAYER |
       VARYING_BIT_PRIMITIVE_SHADING_RATE | VARYING_BIT_PRIMITIVE_ID;
-   
+
    return ctx->s->info.inputs_read & ~ctx->s->info.per_primitive_inputs &
       ~per_prim_builtins;
 }

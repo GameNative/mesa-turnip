@@ -2792,7 +2792,7 @@ static void
 cp_aqe_command(const uint32_t *dwords, uint32_t sizedwords, int level)
 {
    struct rnndomain *domain = rnn_finddomain(rnn->db, "CP_AQE_COMMAND");
-   
+
    uint32_t ib_addrs_dword = rnndec_decodereg(rnn->vc, domain, "SHADER_IB_ADDRS");
    uint32_t ib_sizes_dword = rnndec_decodereg(rnn->vc, domain, "SHADER_IB_LENGTHS");
    uint32_t slot_count_dword = rnndec_decodereg(rnn->vc, domain, "SLOT_COUNT");
