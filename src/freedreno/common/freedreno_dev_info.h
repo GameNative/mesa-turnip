@@ -597,6 +597,21 @@ struct fd_dev_info {
        * together.
        */
       bool has_fs_wave_pair_mode;
+
+      /* A render pass with more than one subpass, an MSAA attachment and no
+       * input attachments must be rendered in sysmem.
+       */
+      bool multi_subpass_msaa_no_input_requires_sysmem;
+
+      /* A render pass with input attachments and an MSAA D32_SFLOAT_S8_UINT
+       * attachment must be rendered in GMEM.
+       */
+      bool msaa_input_d32s8_requires_gmem;
+
+      /* A render pass with an 8x MSAA depth/stencil or non-integer color
+       * attachment must be rendered in sysmem.
+       */
+      bool msaa_8x_requires_sysmem;
    } props;
 
 #define FD_QUIRK(info, name) (info)->quirks.name

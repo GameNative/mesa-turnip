@@ -1509,12 +1509,78 @@ fdm_offset_tiles_exceed_lrz_padding(const struct tu_cmd_buffer *cmd)
 }
 
 static bool
+tu_pass_has_input_attachments(const struct tu_render_pass *pass)
+{
+   for (unsigned i = 0; i < pass->subpass_count; i++) {
+      if (pass->subpasses[i].input_count)
+         return true;
+   }
+   return false;
+}
+
+/* MSAA render passes that A8XX can only render correctly in sysmem. */
+static const char *
+tu_msaa_sysmem_reason(const struct tu_cmd_buffer *cmd)
+{
+   const struct fd_dev_info *info = cmd->device->physical_device->info;
+   const struct tu_render_pass *pass = cmd->state.pass;
+   bool has_msaa = false;
+
+   for (unsigned i = 0; i < pass->attachment_count; i++) {
+      const struct tu_render_pass_attachment *att = &pass->attachments[i];
+
+      if (att->samples > 1)
+         has_msaa = true;
+
+      if (info->props.msaa_8x_requires_sysmem && att->samples == 8) {
+         VkImageAspectFlags aspects = vk_format_aspects(att->format);
+         if ((aspects & (VK_IMAGE_ASPECT_DEPTH_BIT |
+                         VK_IMAGE_ASPECT_STENCIL_BIT)) ||
+             (aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
+              !util_format_is_pure_integer(vk_format_to_pipe_format(att->format))))
+            return "8x MSAA attachment format requires sysmem on A8xx";
+      }
+   }
+
+   if (info->props.multi_subpass_msaa_no_input_requires_sysmem &&
+       pass->subpass_count > 1 && has_msaa &&
+       !tu_pass_has_input_attachments(pass))
+      return "multi-subpass MSAA without input attachments requires sysmem";
+
+   return NULL;
+}
+
+/* MSAA render passes that A8XX can only render correctly in GMEM. */
+static bool
+tu_msaa_requires_gmem(const struct tu_cmd_buffer *cmd)
+{
+   const struct tu_render_pass *pass = cmd->state.pass;
+
+   if (!cmd->device->physical_device->info->props.msaa_input_d32s8_requires_gmem ||
+       !tu_pass_has_input_attachments(pass))
+      return false;
+
+   for (unsigned i = 0; i < pass->attachment_count; i++) {
+      if (pass->attachments[i].format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
+          pass->attachments[i].samples > 1)
+         return true;
+   }
+   return false;
+}
+
+static bool
 use_sysmem_rendering(struct tu_cmd_buffer *cmd,
                      tu_autotune::rp_ctx_t *rp_ctx,
                      tu_autotune::rp_key_opt rp_key)
 {
    if (TU_DEBUG(SYSMEM)) {
       cmd->state.rp.force_render_mode_reason = "TU_DEBUG(SYSMEM)";
+      return true;
+   }
+
+   const char *msaa_sysmem_reason = tu_msaa_sysmem_reason(cmd);
+   if (msaa_sysmem_reason) {
+      cmd->state.rp.force_render_mode_reason = msaa_sysmem_reason;
       return true;
    }
 
@@ -1576,6 +1642,12 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
 
    if (TU_DEBUG(GMEM)) {
       cmd->state.rp.force_render_mode_reason = "TU_DEBUG(GMEM)";
+      return false;
+   }
+
+   if (tu_msaa_requires_gmem(cmd)) {
+      cmd->state.rp.force_render_mode_reason =
+         "MSAA D32S8 with input attachments requires gmem on A8xx";
       return false;
    }
 
