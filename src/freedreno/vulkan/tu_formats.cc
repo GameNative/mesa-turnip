@@ -701,7 +701,15 @@ tu_get_image_format_properties(
          return tu_image_unsupported_format(pImageFormatProperties);
    }
 
-   if (info->type != VK_IMAGE_TYPE_2D &&
+   /* a8xx can also have 3D depth/stencil images that are only copied and
+    * rendered to.
+    */
+   const bool ds_3d_allowed =
+      physical_device->info->chip >= A8XX && info->type == VK_IMAGE_TYPE_3D &&
+      !(info->usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
+   if (info->type != VK_IMAGE_TYPE_2D && !ds_3d_allowed &&
        vk_format_is_depth_or_stencil(info->format))
       return tu_image_unsupported_format(pImageFormatProperties);
 
