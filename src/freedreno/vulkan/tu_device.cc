@@ -349,6 +349,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_dma_buf = true,
+      .EXT_external_memory_host = device->has_host_ptr_import,
       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
       .EXT_fragment_density_map = true,
       .EXT_fragment_density_map_offset = true,
@@ -1470,6 +1471,9 @@ tu_get_properties(struct tu_physical_device *pdevice,
    /* VK_EXT_map_memory_placed */
    os_get_page_size(&os_page_size);
    props->minPlacedMemoryMapAlignment = os_page_size;
+
+   /* VK_EXT_external_memory_host */
+   props->minImportedHostPointerAlignment = os_page_size;
 
    /* VK_EXT_multi_draw */
    props->maxMultiDrawCount = 2048;
@@ -3792,9 +3796,25 @@ tu_AllocateMemory(VkDevice _device,
    const VkImportMemoryFdInfoKHR *fd_info =
       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
 
+   const VkImportMemoryHostPointerInfoEXT *host_ptr_info =
+      vk_find_struct_const(pAllocateInfo->pNext,
+                           IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+
    const uint64_t alignment = mem->vk.alignment;
 
-   if (fd_info && fd_info->handleType) {
+   if (host_ptr_info && host_ptr_info->handleType) {
+      if (host_ptr_info->handleType !=
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+          !device->physical_device->has_host_ptr_import ||
+          (reinterpret_cast<uintptr_t>(host_ptr_info->pHostPointer) |
+           pAllocateInfo->allocationSize) % os_page_size) {
+         result = vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      } else {
+         result = tu_bo_init_host_ptr(device, &mem->bo,
+                                      pAllocateInfo->allocationSize,
+                                      host_ptr_info->pHostPointer);
+      }
+   } else if (fd_info && fd_info->handleType) {
       assert(fd_info->handleType ==
                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
              fd_info->handleType ==
@@ -4540,6 +4560,39 @@ tu_GetMemoryFdPropertiesKHR(VkDevice _device,
    assert(handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
    pMemoryFdProperties->memoryTypeBits =
       (1 << device->physical_device->memory.non_lazy_type_count) - 1;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetMemoryHostPointerPropertiesEXT(
+   VkDevice _device,
+   VkExternalMemoryHandleTypeFlagBits handleType,
+   const void *pHostPointer,
+   VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
+{
+   VK_FROM_HANDLE(tu_device, device, _device);
+   const struct tu_physical_device *pdevice = device->physical_device;
+
+   if (!pHostPointer || !pdevice->has_host_ptr_import ||
+       handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+       reinterpret_cast<uintptr_t>(pHostPointer) % os_page_size)
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   /* Imports are IO-coherent and CPU-cached, so only the cached coherent
+    * memory types can back them.
+    */
+   const VkMemoryPropertyFlags required =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+
+   uint32_t type_bits = 0;
+   for (uint32_t i = 0; i < pdevice->memory.type_count; i++) {
+      if ((pdevice->memory.types[i] & required) == required)
+         type_bits |= BITFIELD_BIT(i);
+   }
+
+   pMemoryHostPointerProperties->memoryTypeBits = type_bits;
    return VK_SUCCESS;
 }
 

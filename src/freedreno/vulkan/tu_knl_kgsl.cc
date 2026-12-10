@@ -18,6 +18,7 @@
 
 #include "util/libsync.h"
 #include "util/os_file.h"
+#include "util/os_misc.h"
 #include "util/timespec.h"
 #include "util/u_debug.h"
 #include "util/u_vector.h"
@@ -611,6 +612,101 @@ kgsl_bo_init_dmabuf(struct tu_device *dev,
 }
 
 static int
+kgsl_import_host_ptr(int fd, void *host_ptr, uint64_t size,
+                     struct kgsl_gpuobj_info *info)
+{
+   struct kgsl_gpuobj_import_useraddr import_useraddr = {
+      .virtaddr = reinterpret_cast<uintptr_t>(host_ptr),
+   };
+   struct kgsl_gpuobj_import req = {
+      .priv = reinterpret_cast<uintptr_t>(&import_useraddr),
+      .priv_len = size,
+      .flags = KGSL_MEMFLAGS_IOCOHERENT,
+      .type = KGSL_USER_MEM_TYPE_ADDR,
+   };
+
+   int ret = safe_ioctl(fd, IOCTL_KGSL_GPUOBJ_IMPORT, &req);
+   if (ret)
+      return -errno;
+
+   *info = (struct kgsl_gpuobj_info) {
+      .id = req.id,
+   };
+   ret = safe_ioctl(fd, IOCTL_KGSL_GPUOBJ_INFO, info);
+
+   /* The import is only usable if it covers the whole range and the kernel
+    * kept it IO-coherent: we expose it only as a HOST_COHERENT type and
+    * never flush it.
+    */
+   if (ret || info->size < size || !(info->flags & KGSL_MEMFLAGS_IOCOHERENT)) {
+      int err = ret ? errno : EINVAL;
+      struct kgsl_gpuobj_free free_req = {
+         .id = req.id,
+      };
+      safe_ioctl(fd, IOCTL_KGSL_GPUOBJ_FREE, &free_req);
+      return -err;
+   }
+
+   return 0;
+}
+
+static bool
+kgsl_is_host_ptr_import_supported(int fd)
+{
+   void *map = mmap(NULL, os_page_size, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   if (map == MAP_FAILED)
+      return false;
+
+   struct kgsl_gpuobj_info info;
+   bool supported = kgsl_import_host_ptr(fd, map, os_page_size, &info) == 0;
+   if (supported) {
+      struct kgsl_gpuobj_free free_req = {
+         .id = info.id,
+      };
+      safe_ioctl(fd, IOCTL_KGSL_GPUOBJ_FREE, &free_req);
+   }
+
+   munmap(map, os_page_size);
+   return supported;
+}
+
+static VkResult
+kgsl_bo_init_host_ptr(struct tu_device *dev,
+                      struct tu_bo **out_bo,
+                      uint64_t size,
+                      void *host_ptr)
+{
+   struct kgsl_gpuobj_info info;
+   int ret = kgsl_import_host_ptr(dev->physical_device->local_fd, host_ptr,
+                                  size, &info);
+   if (ret)
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "Failed to import host memory (%s)", strerror(-ret));
+
+   struct tu_bo *bo = tu_device_lookup_bo(dev, info.id);
+   assert(bo && bo->gem_handle == 0);
+
+   *bo = (struct tu_bo) {
+      .gem_handle = info.id,
+      .size = size,
+      .iova = info.gpuaddr,
+      .map = host_ptr,
+      .name = tu_debug_bos_add(dev, size, "host-import"),
+      .refcnt = 1,
+      .shared_fd = -1,
+      .never_unmap = true,
+      .host_ptr = true,
+   };
+
+   tu_dump_bo_init(dev, bo);
+
+   *out_bo = bo;
+
+   return VK_SUCCESS;
+}
+
+static int
 kgsl_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo)
 {
    assert(bo->shared_fd != -1);
@@ -657,7 +753,8 @@ kgsl_bo_finish(struct tu_device *dev, struct tu_bo *bo)
    tu_debug_bos_del(dev, bo);
    tu_dump_bo_del(dev, bo);
 
-   if (bo->map) {
+   /* The mapping of imported host memory belongs to the application. */
+   if (bo->map && !bo->host_ptr) {
       TU_RMV(bo_unmap, dev, bo);
       munmap(bo->map, bo->size);
    }
@@ -3104,6 +3201,7 @@ static const struct tu_knl kgsl_knl_funcs = {
       .submitqueue_close = kgsl_submitqueue_close,
       .bo_init = kgsl_bo_init,
       .bo_init_dmabuf = kgsl_bo_init_dmabuf,
+      .bo_init_host_ptr = kgsl_bo_init_host_ptr,
       .bo_export_dmabuf = kgsl_bo_export_dmabuf,
       .bo_map = kgsl_bo_map,
       .bo_allow_dump = kgsl_bo_allow_dump,
@@ -3259,6 +3357,10 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
    device->has_cached_coherent_memory = kgsl_is_memory_type_supported(
       fd, KGSL_MEMFLAGS_IOCOHERENT |
              (KGSL_CACHEMODE_WRITEBACK << KGSL_CACHEMODE_SHIFT));
+
+   os_get_page_size(&os_page_size);
+   device->has_host_ptr_import = device->has_cached_coherent_memory &&
+      kgsl_is_host_ptr_import_supported(fd);
 
    device->has_sparse = kgsl_is_virtual_bo_supported(fd);
    device->has_sparse_prr = device->has_sparse;

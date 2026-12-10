@@ -143,6 +143,8 @@ struct tu_physical_device
    uint64_t va_size;
 
    bool has_cached_coherent_memory;
+   /* The kernel can import application memory IO-coherently. */
+   bool has_host_ptr_import;
    bool has_cached_non_coherent_memory;
    /* Index for device local, host-coherent, host-cached memory.
     * Only set to positive index when overwriting device-local, uncached memory
