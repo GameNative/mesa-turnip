@@ -276,6 +276,8 @@ enum tu_cmd_flush_bits {
  */
 enum tu_cmd_ccu_state {
    TU_CMD_CCU_SYSMEM,
+   /* Sysmem rendering with GMEM space for native mesh draws. */
+   TU_CMD_CCU_SYSMEM_MESH,
    TU_CMD_CCU_GMEM,
    TU_CMD_CCU_UNKNOWN,
 };

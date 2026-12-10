@@ -876,7 +876,8 @@ tu6_emit_vpc(struct tu_cs *cs,
              const struct ir3_shader_variant *ds,
              const struct ir3_shader_variant *gs,
              const struct ir3_shader_variant *fs,
-             const struct tu_per_prim_layout *per_prim)
+             const struct tu_per_prim_layout *per_prim,
+             const struct tu_mesh_vpc *mesh)
 {
    const struct ir3_shader_variant *last_shader;
    if (gs) {
@@ -888,12 +889,26 @@ tu6_emit_vpc(struct tu_cs *cs,
    }
 
    struct ir3_shader_linkage linkage = {
+      .max_loc = (uint8_t) (mesh ? mesh->first_loc : 0),
       .primid_loc = 0xff,
       .clip0_loc = 0xff,
       .clip1_loc = 0xff,
    };
    if (fs)
       ir3_link_shaders(&linkage, last_shader, fs, true);
+
+   /* The passthrough vertex stage of a mesh pipeline keeps every output at
+    * the location of its register.
+    */
+   if (mesh) {
+      linkage.max_loc = mesh->first_loc;
+      for (unsigned i = 0; i < linkage.cnt; i++) {
+         linkage.var[i].loc = linkage.var[i].regid;
+         linkage.max_loc = MAX2(linkage.max_loc,
+                                linkage.var[i].regid +
+                                util_last_bit(linkage.var[i].compmask));
+      }
+   }
 
    /* Position/etc. comes after per-primitive varyings and must be aligned to 4 if there are any. */
    if (per_prim && fs->per_prim_count)
@@ -925,6 +940,30 @@ tu6_emit_vpc(struct tu_cs *cs,
       layer_loc = ir3_find_input_loc(fs, VARYING_SLOT_LAYER);
       view_loc = ir3_find_input_loc(fs, VARYING_SLOT_VIEWPORT);
       shading_rate_loc = ir3_find_input_loc(fs, VARYING_SLOT_PRIMITIVE_SHADING_RATE);
+   } else if (mesh) {
+      if (layer_regid != regid(63, 0)) {
+         if (mesh->direct_slots & VARYING_BIT_LAYER) {
+            layer_loc = layer_regid;
+         } else {
+            layer_loc = linkage.max_loc;
+            ir3_link_add(&linkage, VARYING_SLOT_LAYER, layer_regid, 0x1, linkage.max_loc);
+         }
+      }
+
+      if (view_regid != regid(63, 0)) {
+         if (mesh->direct_slots & VARYING_BIT_VIEWPORT) {
+            view_loc = view_regid;
+         } else {
+            view_loc = linkage.max_loc;
+            ir3_link_add(&linkage, VARYING_SLOT_VIEWPORT, view_regid, 0x1, linkage.max_loc);
+         }
+      }
+
+      if (shading_rate_regid != regid(63, 0)) {
+         shading_rate_loc = shading_rate_regid;
+         ir3_link_add(&linkage, VARYING_SLOT_PRIMITIVE_SHADING_RATE,
+                      shading_rate_regid, 0x1, shading_rate_loc);
+      }
    } else {
       if (layer_regid != regid(63, 0)) {
          layer_loc = linkage.max_loc;
@@ -950,7 +989,7 @@ tu6_emit_vpc(struct tu_cs *cs,
          continue;
 
       if (position_loc == 0xff)
-         position_loc = linkage.max_loc;
+         position_loc = mesh ? last_shader->outputs[i].regid : linkage.max_loc;
 
       ir3_link_add(&linkage, last_shader->outputs[i].slot,
                    last_shader->outputs[i].regid,
@@ -959,8 +998,8 @@ tu6_emit_vpc(struct tu_cs *cs,
    }
 
    if (pointsize_regid != regid(63, 0)) {
-      pointsize_loc = linkage.max_loc;
-      ir3_link_add(&linkage, VARYING_SLOT_PSIZ, pointsize_regid, 0x1, linkage.max_loc);
+      pointsize_loc = mesh ? pointsize_regid : linkage.max_loc;
+      ir3_link_add(&linkage, VARYING_SLOT_PSIZ, pointsize_regid, 0x1, pointsize_loc);
    }
 
    uint8_t clip_cull_mask = last_shader->clip_mask | last_shader->cull_mask;
@@ -968,14 +1007,14 @@ tu6_emit_vpc(struct tu_cs *cs,
    /* Handle the case where clip/cull distances aren't read by the FS */
    uint32_t clip0_loc = linkage.clip0_loc, clip1_loc = linkage.clip1_loc;
    if (clip0_loc == 0xff && clip0_regid != regid(63, 0)) {
-      clip0_loc = linkage.max_loc;
+      clip0_loc = mesh ? clip0_regid : linkage.max_loc;
       ir3_link_add(&linkage, VARYING_SLOT_CLIP_DIST0, clip0_regid,
-                   clip_cull_mask & 0xf, linkage.max_loc);
+                   clip_cull_mask & 0xf, clip0_loc);
    }
    if (clip1_loc == 0xff && clip1_regid != regid(63, 0)) {
-      clip1_loc = linkage.max_loc;
+      clip1_loc = mesh ? clip1_regid : linkage.max_loc;
       ir3_link_add(&linkage, VARYING_SLOT_CLIP_DIST1, clip1_regid,
-                   clip_cull_mask >> 4, linkage.max_loc);
+                   clip_cull_mask >> 4, clip1_loc);
    }
 
    tu6_setup_streamout<CHIP>(cs, last_shader, &linkage);
@@ -1002,17 +1041,43 @@ tu6_emit_vpc(struct tu_cs *cs,
 
    /* map outputs of the last shader to VPC */
    assert(linkage.cnt <= 32);
-   const uint32_t sp_out_count = DIV_ROUND_UP(linkage.cnt, 2);
-   const uint32_t sp_vpc_dst_count = DIV_ROUND_UP(linkage.cnt, 4);
    uint32_t sp_out[16] = {0};
    uint32_t sp_vpc_dst[8] = {0};
-   for (uint32_t i = 0; i < linkage.cnt; i++) {
-      reinterpret_cast<uint16_t *>(sp_out)[i] =
-         A6XX_SP_VS_OUTPUT_REG_A_REGID(linkage.var[i].regid) |
-         A6XX_SP_VS_OUTPUT_REG_A_COMPMASK(linkage.var[i].compmask);
-      reinterpret_cast<uint8_t *>(sp_vpc_dst)[i] =
-         A6XX_SP_VS_VPC_DEST_REG_OUTLOC0(linkage.var[i].loc);
+   unsigned out_count = linkage.cnt;
+   if (mesh) {
+      /* One output per vec4 register, covering every component linked from
+       * it.
+       */
+      out_count = 0;
+      for (unsigned reg = 0; reg < 64 && out_count < 32; reg++) {
+         unsigned compmask = 0;
+         for (uint32_t i = 0; i < linkage.cnt; i++) {
+            if (linkage.var[i].slot < 64 &&
+                (mesh->direct_slots & BITFIELD64_BIT(linkage.var[i].slot)))
+               continue;
+            if (linkage.var[i].regid / 4 == reg)
+               compmask |= linkage.var[i].compmask << (linkage.var[i].regid % 4);
+         }
+         if (!(compmask & 0xf))
+            continue;
+         reinterpret_cast<uint16_t *>(sp_out)[out_count] =
+            A6XX_SP_VS_OUTPUT_REG_A_REGID(4 * reg) |
+            A6XX_SP_VS_OUTPUT_REG_A_COMPMASK(compmask & 0xf);
+         reinterpret_cast<uint8_t *>(sp_vpc_dst)[out_count] =
+            A6XX_SP_VS_VPC_DEST_REG_OUTLOC0(4 * reg);
+         out_count++;
+      }
+   } else {
+      for (uint32_t i = 0; i < linkage.cnt; i++) {
+         reinterpret_cast<uint16_t *>(sp_out)[i] =
+            A6XX_SP_VS_OUTPUT_REG_A_REGID(linkage.var[i].regid) |
+            A6XX_SP_VS_OUTPUT_REG_A_COMPMASK(linkage.var[i].compmask);
+         reinterpret_cast<uint8_t *>(sp_vpc_dst)[i] =
+            A6XX_SP_VS_VPC_DEST_REG_OUTLOC0(linkage.var[i].loc);
+      }
    }
+   const uint32_t sp_out_count = DIV_ROUND_UP(out_count, 2);
+   const uint32_t sp_vpc_dst_count = DIV_ROUND_UP(out_count, 4);
 
    tu_crb crb = cs->crb(sp_out_count + sp_vpc_dst_count + 12);
    uint32_t *regs;
@@ -1159,7 +1224,7 @@ tu6_emit_vpc(struct tu_cs *cs,
                                          .layer = per_prim->writes_layer,
                                          .shadingrate = per_prim->writes_shading_rate));
             crb.add(VPC_PA_BUFFER_STRIDE(CHIP, per_prim->buffer_stride));
-         } else if (CHIP >= A7XX) {
+         } else if (CHIP >= A7XX && !mesh) {
             crb.add(VPC_MESH_CNTL(CHIP, 0));
          }
          break;
@@ -1202,7 +1267,7 @@ tu6_emit_vpc(struct tu_cs *cs,
 
    switch (last_shader->type) {
    case MESA_SHADER_VERTEX:
-      crb.add(A6XX_SP_VS_OUTPUT_CNTL(.out = linkage.cnt));
+      crb.add(A6XX_SP_VS_OUTPUT_CNTL(.out = out_count));
       crb.add(VPC_VS_SIV_CNTL(CHIP,
          .layerloc = layer_loc,
          .viewloc = view_loc,
@@ -1273,7 +1338,7 @@ tu6_emit_vpc(struct tu_cs *cs,
                                    .startvaryid4pa = fs->per_prim_start,
                                    .vpcpafetchen = fs->per_prim_count != 0));
          crb.add(PC_PA_CNTL(CHIP, .mesh_primiden = fs->per_prim_count != 0));
-      } else {
+      } else if (!mesh) {
          crb.add(VPC_PA_CNTL(CHIP, 0));
          crb.add(PC_PA_CNTL(CHIP, 0));
       }
@@ -1284,7 +1349,8 @@ tu6_emit_vpc(struct tu_cs *cs,
     * shaders, so we have to force off PrimitiveID-related FS bits if the FS is used with a mesh shader and PrimitiveID
     * is a per-primitive varying.
     */
-   crb.add(A6XX_VFD_CNTL_6(.primid4psen = fs && fs->reads_primid && !per_prim));
+   crb.add(A6XX_VFD_CNTL_6(.primid4psen = fs && fs->reads_primid && !per_prim,
+                           .unknown = mesh ? 0xfc00 : 0));
 
    crb.add(PC_PS_CNTL(CHIP, .primitiveiden = fs && fs->reads_primid && !per_prim));
 
@@ -1738,6 +1804,578 @@ tu_mesh_calc_buffer_layout(struct tu_device *dev, struct tu_program_state *prog,
 
       assert(sysmem_offset <= TU_MESH_SYSMEM_BUFFER_SIZE);
    }
+}
+
+/* Native A8XX mesh pipelines.
+ *
+ * The vertex stage of a mesh draw is a passthrough program that executes
+ * nothing: VFD fetches the vertex records written by the mesh shader into the
+ * output registers, one vec4 register per tu_mesh_layout register, and VPC
+ * reads each output at the location of its register.
+ */
+
+#define TU8_MESH_PASSTHROUGH_VS_DWORDS 32
+
+/* VFD fetch formats for 1 to 4 32-bit components. */
+static const uint32_t tu8_mesh_vfd_fetch_format[4] = {
+   0x04b00000, 0x06800000, 0x07200000, 0x08300000,
+};
+
+static bool
+tu8_mesh_vtx_valid(const struct tu_mesh_layout *l, unsigned slot)
+{
+   return l->vtx_off[slot] != TU_MESH_LAYOUT_NONE_16;
+}
+
+static uint32_t
+tu8_mesh_vtx_loc(const struct tu_mesh_layout *l, unsigned slot)
+{
+   if (!tu8_mesh_vtx_valid(l, slot))
+      return 0xff;
+   return 4 * l->vtx_reg[slot] + (l->vtx_comp[slot] & 3);
+}
+
+/* Number of components used in vec4 register reg of a vertex record, or -1
+ * if no output is assigned to it.
+ */
+static int
+tu8_mesh_reg_comps(const struct tu_mesh_layout *l, unsigned reg)
+{
+   int comps = -1;
+   for (unsigned slot = 0; slot < 64; slot++) {
+      if (l->vtx_reg[slot] == reg)
+         comps = MAX2(comps, l->vtx_comps[slot] + l->vtx_comp[slot]);
+   }
+   return comps;
+}
+
+static bool
+tu8_mesh_layer_written(const struct tu_mesh_layout *l)
+{
+   return (l->writes_layer & 1) || l->layer_from_view == 1;
+}
+
+/* Per-primitive attribute fetch: the number of components fetched per
+ * primitive and the first fragment input location they are written to.
+ */
+struct tu8_mesh_pa {
+   unsigned count;
+   unsigned first;
+};
+
+static bool
+tu8_mesh_fs_input_per_prim(const struct tu_mesh_layout *l,
+                           const struct ir3_shader_variant *fs, unsigned i)
+{
+   return fs->inputs[i].per_prim ||
+          (l->writes_primitive_id == 1 &&
+           fs->inputs[i].slot == VARYING_SLOT_PRIMITIVE_ID);
+}
+
+static struct tu8_mesh_pa
+tu8_mesh_pa(const struct tu_mesh_layout *l, const struct ir3_shader_variant *fs)
+{
+   struct tu8_mesh_pa pa = {};
+
+   if (fs) {
+      unsigned start = ~0u, end = 0;
+      for (unsigned i = 0; i < fs->inputs_count; i++) {
+         if (!tu8_mesh_fs_input_per_prim(l, fs, i))
+            continue;
+         start = MIN2(start, fs->inputs[i].inloc);
+         end = MAX2(end, fs->inputs[i].inloc +
+                         util_last_bit(fs->inputs[i].compmask));
+      }
+
+      if (start != ~0u && end != start) {
+         pa.count = end - start;
+         if (l->writes_primitive_id == 1) {
+            for (unsigned i = 0; i < fs->inputs_count; i++) {
+               if (fs->inputs[i].slot != VARYING_SLOT_PRIMITIVE_ID)
+                  continue;
+               if (!fs->inputs[i].per_prim)
+                  pa.count = MAX2(pa.count, 4);
+               break;
+            }
+         }
+      }
+   } else {
+      for (unsigned slot = 0; slot < 64; slot++) {
+         if (l->prim_off[slot] != TU_MESH_LAYOUT_NONE_16)
+            pa.count += l->prim_comps[slot] ? l->prim_comps[slot] : 4;
+      }
+   }
+
+   if (!l->num_prim_attrs) {
+      pa.first = 0;
+   } else if (!fs) {
+      pa.first = 4;
+   } else {
+      pa.first = ~0u;
+      for (unsigned i = 0; i < fs->inputs_count; i++) {
+         if (tu8_mesh_fs_input_per_prim(l, fs, i))
+            pa.first = MIN2(pa.first, fs->inputs[i].inloc);
+      }
+      if (pa.first == ~0u) {
+         pa.first = l->writes_primitive_id == 1 ?
+            4 * (l->num_vtx_regs_no_pos_psiz + l->num_prim_attrs) :
+            4 * l->num_vtx_regs + 4;
+      }
+   }
+
+   return pa;
+}
+
+static uint32_t
+tu8_mesh_pc_vs_cntl(const struct tu_mesh_layout *l)
+{
+   return (l->vtx_stride >> 2) |
+          COND(tu8_mesh_vtx_valid(l, VARYING_SLOT_PSIZ), 1u << 8) |
+          ((l->writes_layer & 1) ? (1u << 9) : (uint32_t) l->layer_from_view << 9) |
+          ((uint32_t) l->writes_viewport << 10) |
+          ((uint32_t) (l->clip_mask | l->cull_mask) << 16) |
+          ((uint32_t) l->writes_shading_rate << 24);
+}
+
+/* Shader, output and VPC location setup of the passthrough vertex stage. */
+static void
+tu8_emit_mesh_vs_outputs(struct tu_cs *cs, const struct tu_mesh_layout *l,
+                         const struct ir3_shader_variant *mesh,
+                         uint32_t view_mask, uint64_t binary_iova,
+                         const struct tu8_mesh_pa *pa)
+{
+   bool psize = tu8_mesh_vtx_valid(l, VARYING_SLOT_PSIZ);
+   unsigned views = util_last_bit(view_mask);
+
+   uint16_t outputs[64];
+   uint8_t dests[64];
+   unsigned num_outputs = 0;
+   for (unsigned reg = 0; reg < l->num_vtx_regs; reg++) {
+      int comps = tu8_mesh_reg_comps(l, reg);
+      if (comps <= 0)
+         continue;
+      outputs[num_outputs] =
+         A6XX_SP_VS_OUTPUT_REG_A_REGID(4 * reg) |
+         A6XX_SP_VS_OUTPUT_REG_A_COMPMASK(comps == 32 ? 0xf : BITFIELD_MASK(comps) & 0xf);
+      dests[num_outputs] = 4 * reg;
+      num_outputs++;
+   }
+
+   tu_crb crb = cs->crb(0);
+
+   crb.add(SP_VS_CONST_CONFIG(A8XX, .enabled = true));
+   crb.add(A6XX_SP_VS_CONFIG(.dword = sp_xs_config(mesh)));
+   crb.add(A6XX_SP_VS_BASE(.qword = binary_iova));
+   crb.add(A6XX_SP_VS_CNTL_0(.dword = (psize ? 0x08002000 : 0x2000) |
+                                      ((l->num_vtx_regs - psize) << 7)));
+   crb.add(A6XX_SP_VS_OUTPUT_CNTL(.out = num_outputs));
+   for (unsigned i = 0; i < DIV_ROUND_UP(num_outputs, 2); i++) {
+      uint32_t value = outputs[2 * i];
+      if (2 * i + 1 < num_outputs)
+         value |= (uint32_t) outputs[2 * i + 1] << 16;
+      crb.add(A6XX_SP_VS_OUTPUT_REG(i, .dword = value));
+   }
+   for (unsigned i = 0; i < DIV_ROUND_UP(num_outputs, 4); i++) {
+      uint32_t value = 0;
+      for (unsigned j = 0; j < 4 && 4 * i + j < num_outputs; j++)
+         value |= (uint32_t) dests[4 * i + j] << (8 * j);
+      crb.add(A6XX_SP_VS_VPC_DEST_REG(i, .dword = value));
+   }
+   crb.add(A6XX_SP_VS_PROGRAM_COUNTER_OFFSET(0));
+   crb.add(A6XX_SP_VS_INSTR_SIZE(1));
+
+   crb.add(PC_STEREO_RENDERING_CNTL(A8XX, .enable = views > 1,
+                                    .disablemultipos = views > 1,
+                                    .views = views > 1 ? views : 0));
+   crb.add(A6XX_VFD_STEREO_RENDERING_CNTL(.enable = views > 1,
+                                          .disablemultipos = views > 1,
+                                          .views = views > 1 ? views : 0));
+   crb.add(VPC_STEREO_RENDERING_CNTL(A8XX, .enable = views > 1,
+                                     .disablemultipos = views > 1,
+                                     .views = views > 1 ? views : 0));
+   crb.add(PC_VS_INPUT_CNTL(A8XX, .dword = 0));
+   if (view_mask) {
+      crb.add(PC_STEREO_RENDERING_VIEWMASK(A8XX, view_mask));
+      crb.add(VPC_STEREO_RENDERING_VIEWMASK(A8XX, view_mask));
+   }
+
+   uint32_t clip_cull = l->clip_mask | l->cull_mask;
+   crb.add(PC_VS_CNTL(A8XX, .dword = tu8_mesh_pc_vs_cntl(l)));
+   crb.add(VPC_VS_CNTL(A8XX, .dword = (l->vtx_stride >> 2) |
+                                      (tu8_mesh_vtx_loc(l, VARYING_SLOT_POS) << 8) |
+                                      (tu8_mesh_vtx_loc(l, VARYING_SLOT_PSIZ) << 16)));
+   crb.add(VPC_VS_CLIP_CULL_CNTL(A8XX, .dword = clip_cull |
+                                 (tu8_mesh_vtx_loc(l, VARYING_SLOT_CLIP_DIST0) << 8) |
+                                 (tu8_mesh_vtx_loc(l, VARYING_SLOT_CLIP_DIST1) << 16)));
+   crb.add(VPC_VS_SIV_CNTL(A8XX, .dword =
+      (tu8_mesh_layer_written(l) ? 4 * l->layer_reg : 0xff) |
+      (l->writes_viewport == 1 ? ((l->viewport_reg << 10) | 0x100) : 0xff00) |
+      0xff0000));
+   crb.add(A6XX_RB_INTERP_CNTL(.dword = 0x400));
+   crb.add(VPC_VARYING_INTERP_MODE_MODE(A8XX, 0, 0x550000));
+   for (unsigned i = 1; i < 8; i++)
+      crb.add(VPC_VARYING_INTERP_MODE_MODE(A8XX, i, 0));
+
+   if (pa->count) {
+      crb.add(PC_PA_CNTL(A8XX, .dword = 1));
+      crb.add(VPC_PA_BUFFER_STRIDE(A8XX, l->prim_stride));
+      crb.add(VPC_PA_CNTL(A8XX, .dword = pa->count | (pa->first << 8) | 0x10000));
+   }
+
+   unsigned num_fetch = 0;
+   for (unsigned reg = 0; reg < l->num_vtx_regs; reg++) {
+      if (tu8_mesh_reg_comps(l, reg) >= 0)
+         num_fetch++;
+   }
+
+   crb.add(A6XX_VFD_CNTL_6(.unknown = 0xfc00));
+   crb.add(GRAS_SC_SCREEN_SCISSOR_TL(A8XX, 0, .dword = 0));
+   crb.add(VPC_PS_RAST_CNTL(A8XX, .dword = 3));
+   crb.add(A6XX_VFD_CNTL_0(.dword = num_fetch << 8));
+   crb.add(A6XX_VFD_CNTL_1(.dword = 0xfcfcfcfc));
+
+   crb.flush();
+}
+
+/* Vertex fetch of the passthrough vertex stage. */
+static void
+tu8_emit_mesh_vs_fetch(struct tu_cs *cs, const struct tu_mesh_layout *l)
+{
+   tu_crb crb = cs->crb(0);
+
+   crb.add(A6XX_VFD_MODE_CNTL(.dword = 3));
+   /* Not in the register database. */
+   crb.add(tu_reg_value { .reg = 0xa00a, .value = 0xfcfcfcfc });
+   crb.add(tu_reg_value { .reg = 0xa013, .value = l->vtx_stride });
+
+   unsigned k = 0;
+   for (unsigned reg = 0; reg < l->num_vtx_regs; reg++) {
+      int comps = tu8_mesh_reg_comps(l, reg);
+      if (comps < 0)
+         continue;
+
+      unsigned min_off = ~0u;
+      for (unsigned slot = 0; slot < 64; slot++) {
+         if (l->vtx_reg[slot] == reg)
+            min_off = MIN2(min_off, l->vtx_off[slot]);
+      }
+      if (reg == l->vtx_reg[VARYING_SLOT_PSIZ])
+         comps = 1;
+
+      uint32_t fmt = tu8_mesh_vfd_fetch_format[comps ? MIN2(comps, 4) - 1 : 3];
+      crb.add(A6XX_VFD_FETCH_INSTR_INSTR(k++, .dword = fmt | (min_off << 5) |
+                                                         0x40000000));
+   }
+
+   k = 0;
+   for (unsigned reg = 0; reg < l->num_vtx_regs; reg++) {
+      int comps = tu8_mesh_reg_comps(l, reg);
+      if (comps < 0)
+         continue;
+      if (reg == l->vtx_reg[VARYING_SLOT_PSIZ])
+         comps = 1;
+      else if (!comps)
+         comps = 4;
+      crb.add(A6XX_VFD_DEST_CNTL_INSTR(k++, .dword = BITFIELD_MASK(comps) |
+                                                      (reg << 6)));
+   }
+
+   crb.flush();
+}
+
+/* The vertex stage as seen by VPC linking: one output per vertex record
+ * slot at register 4 * vtx_reg + vtx_comp, plus gl_Layer and
+ * gl_ViewportIndex when the mesh shader writes them per primitive.
+ */
+static void
+tu8_mesh_vpc_vs(struct ir3_shader_variant *vs, const struct tu_mesh_layout *l)
+{
+   vs->type = MESA_SHADER_VERTEX;
+   vs->clip_mask = l->clip_mask;
+   vs->cull_mask = l->cull_mask;
+
+   unsigned n = 0;
+   if (l->writes_layer) {
+      vs->outputs[n].slot = VARYING_SLOT_LAYER;
+      vs->outputs[n].regid = 4 * l->layer_reg;
+      n++;
+   }
+   if (l->writes_viewport) {
+      vs->outputs[n].slot = VARYING_SLOT_VIEWPORT;
+      vs->outputs[n].regid = (4 * l->viewport_reg) | 1;
+      n++;
+   }
+   for (unsigned slot = 0; slot < 64 && n < ARRAY_SIZE(vs->outputs); slot++) {
+      if (!tu8_mesh_vtx_valid(l, slot))
+         continue;
+      vs->outputs[n].slot = slot;
+      vs->outputs[n].regid = (4 * l->vtx_reg[slot]) | (l->vtx_comp[slot] & 3);
+      n++;
+   }
+   vs->outputs_count = n;
+}
+
+/* Fragment inputs at the locations the mesh outputs are written to. */
+static void
+tu8_mesh_vpc_fs(struct ir3_shader_variant *fs, const struct tu_mesh_layout *l,
+                unsigned pa_first)
+{
+   for (unsigned i = 0; i < fs->inputs_count; i++) {
+      unsigned slot = fs->inputs[i].slot;
+      if (fs->inputs[i].sysval || slot >= 64)
+         continue;
+
+      if ((fs->inputs[i].per_prim || slot == VARYING_SLOT_PRIMITIVE_ID) &&
+          l->prim_off[slot] != TU_MESH_LAYOUT_NONE_16) {
+         fs->inputs[i].inloc = pa_first + l->prim_off[slot] / 4;
+      } else if (tu8_mesh_vtx_valid(l, slot)) {
+         fs->inputs[i].inloc = l->vtx_comp[slot] + 4 * l->vtx_reg[slot];
+      }
+   }
+}
+
+/* Keep only the fragment inputs that are linked to vertex outputs. */
+static void
+tu8_mesh_vpc_filter_fs(struct ir3_shader_variant *fs,
+                       const struct tu_mesh_layout *l, bool primid_per_vertex)
+{
+   unsigned n = 0, total = 0;
+   for (unsigned i = 0; i < fs->inputs_count; i++) {
+      unsigned slot = fs->inputs[i].slot;
+      if (fs->inputs[i].per_prim ||
+          (primid_per_vertex && slot == VARYING_SLOT_PRIMITIVE_ID) ||
+          (l->writes_layer && slot == VARYING_SLOT_LAYER) ||
+          (l->writes_viewport && slot == VARYING_SLOT_VIEWPORT))
+         continue;
+
+      fs->inputs[n] = fs->inputs[i];
+      if (fs->inputs[n].bary) {
+         total = MAX2(total, fs->inputs[n].inloc +
+                             util_last_bit(fs->inputs[n].compmask));
+      }
+      n++;
+   }
+   fs->inputs_count = n;
+   fs->total_in = total;
+}
+
+static bool
+tu8_mesh_fs_reads(const struct ir3_shader_variant *fs, gl_varying_slot slot)
+{
+   int i = ir3_find_input(fs, slot);
+   return i >= 0 && fs->inputs[i].inloc != 0xff;
+}
+
+static void
+tu8_emit_mesh_vpc(struct tu_cs *cs, const struct tu_mesh_layout *l,
+                  const struct ir3_shader_variant *fs,
+                  const struct tu8_mesh_pa *pa)
+{
+   struct ir3_shader_variant *vs = (struct ir3_shader_variant *)
+      calloc(1, sizeof(*vs));
+   struct ir3_shader_variant *fs_linked = (struct ir3_shader_variant *)
+      malloc(sizeof(*fs));
+   struct ir3_shader_variant *fs_vpc = (struct ir3_shader_variant *)
+      malloc(sizeof(*fs));
+   if (!vs || !fs_linked || !fs_vpc) {
+      free(vs);
+      free(fs_linked);
+      free(fs_vpc);
+      tu_cs_fail(cs, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   tu8_mesh_vpc_vs(vs, l);
+
+   /* gl_PrimitiveID read as a per-vertex input by the fragment shader. */
+   bool primid_per_vertex = false;
+   if (l->writes_primitive_id == 1) {
+      for (unsigned i = 0; i < fs->inputs_count; i++) {
+         if (fs->inputs[i].slot == VARYING_SLOT_PRIMITIVE_ID &&
+             !fs->inputs[i].per_prim) {
+            primid_per_vertex = true;
+            break;
+         }
+      }
+   }
+
+   memcpy(fs_linked, fs, sizeof(*fs));
+   tu8_mesh_vpc_fs(fs_linked, l, pa->first);
+   memcpy(fs_vpc, fs_linked, sizeof(*fs));
+   tu8_mesh_vpc_filter_fs(fs_vpc, l, primid_per_vertex);
+
+   struct tu_mesh_vpc mesh_vpc = {
+      .direct_slots = (l->writes_layer ? VARYING_BIT_LAYER : 0) |
+                      (l->writes_viewport ? VARYING_BIT_VIEWPORT : 0),
+      .first_loc = (uint8_t) (primid_per_vertex ?
+                              4 * l->vtx_reg[VARYING_SLOT_POS] : 0),
+   };
+
+   tu6_emit_vpc<A8XX>(cs, vs, NULL, NULL, NULL, fs_vpc, NULL, &mesh_vpc);
+
+   tu_crb crb = cs->crb(0);
+
+   if ((l->layer_from_view & 1) || l->writes_shading_rate == 1)
+      crb.add(PC_VS_CNTL(A8XX, .dword = tu8_mesh_pc_vs_cntl(l)));
+
+   if (l->layer_from_view & 1) {
+      crb.add(VPC_VS_SIV_CNTL(A8XX, .dword =
+         4 * l->layer_reg |
+         (l->writes_viewport == 1 ? ((l->viewport_reg << 10) | 0x100) : 0xff00) |
+         0xff0000));
+      crb.add(GRAS_SU_VS_SIV_CNTL(A8XX, .dword = (2u * l->writes_viewport) | 1));
+   }
+
+   crb.add(A6XX_VFD_CNTL_6(.unknown = 0xfc00));
+   crb.add(SP_LB_PARAM_LIMIT(A8XX, .dword = 0xf));
+   crb.add(RB_LB_PARAM_LIMIT(A8XX, .dword = 0xf));
+   crb.add(A6XX_SP_PS_PVT_MEM_SIZE(.dword = 0x80000000));
+   crb.add(SP_PS_HYSTERESIS(A8XX, .dword = 0x2100));
+
+   unsigned total = pa->count ? pa->first + pa->count : 0;
+   total = MAX2(total, fs_vpc->total_in);
+
+   uint32_t pa_cntl = pa->first << 8;
+   if (pa->count) {
+      crb.add(PC_PA_CNTL(A8XX, .dword = 1));
+      crb.add(VPC_PA_BUFFER_STRIDE(A8XX, l->prim_stride));
+      pa_cntl |= 0x10000 | pa->count;
+   }
+   crb.add(VPC_PA_CNTL(A8XX, .dword = pa_cntl));
+
+   crb.add(PC_PS_CNTL(A8XX, .dword = 0));
+   crb.add(VPC_PS_CNTL(A8XX, .dword =
+      (ir3_find_input_loc(fs_vpc, VARYING_SLOT_VIEW_INDEX) << 24) |
+      ((uint32_t) (total != 0) << 16) | 0xff00 | total));
+   crb.add(SP_PS_CNTL_1(A8XX,
+      .sysval_regs_count = tu_fs_sysval_regs(fs),
+      .defer_wave_alloc_dis = true,
+      .evict_buf_mode = 1,
+      .wave_pair_mode = fs->compiler->info->props.has_fs_wave_pair_mode
+                           ? A8XX_WAVE_PAIR_ENABLE
+                           : A8XX_WAVE_PAIR_DISABLE,
+      /* NUM_TOTAL_VAR */
+      .dword = total << 13));
+
+   crb.flush();
+
+   if (pa->count ||
+       (l->writes_layer == 1 && tu8_mesh_fs_reads(fs_linked, VARYING_SLOT_LAYER)) ||
+       (l->writes_viewport == 1 && tu8_mesh_fs_reads(fs_linked, VARYING_SLOT_VIEWPORT)))
+      tu6_emit_vpc_varying_modes<A8XX>(cs, fs_linked, vs, NULL);
+
+   free(fs_linked);
+   free(fs_vpc);
+   free(vs);
+}
+
+static uint32_t
+tu8_mesh_ndrange(const struct ir3_shader_variant *v)
+{
+   unsigned dim = v->local_size[2] > 1 ? 3 : v->local_size[1] > 1 ? 2 : 1;
+   return SP_CS_NDRANGE_0(A7XX, .kerneldim = dim,
+                          .localsizex = v->local_size[0] - 1,
+                          .localsizey = v->local_size[1] - 1,
+                          .localsizez = v->local_size[2] - 1).value;
+}
+
+static void
+tu8_emit_mesh_descriptor(struct tu_cs *cs, const struct tu_mesh_layout *l,
+                         const struct tu_shader *task,
+                         const struct tu_shader *mesh, bool real_fs)
+{
+   tu_cs_emit(cs, COND(task, A8XX_MESH_SHADER_0_TASK_SHADER_EN) |
+                  COND(!real_fs, A8XX_MESH_SHADER_0_SKIP_DRAW) |
+                  COND(l->writes_cull_primitive, A8XX_MESH_SHADER_0_MESH_VIS_EN) |
+                  COND(l->num_prim_attrs, A8XX_MESH_SHADER_0_USE_PRIMITIVE_VARYINGS) |
+                  COND(!tu8_mesh_vtx_valid(l, VARYING_SLOT_POS), 1u << 4) |
+                  A8XX_MESH_SHADER_0_PRIM_TYPE(l->verts_per_prim == 2 ?
+                                               MESH_PT_LINELIST :
+                                               MESH_PT_TRILIST));
+   tu_cs_emit_qw(cs, task ? task->state.iova : 0);
+   tu_cs_emit(cs, task ? task->state.size : 0);
+   tu_cs_emit_qw(cs, mesh->state.iova);
+   tu_cs_emit(cs, mesh->state.size);
+   tu_cs_emit(cs, (l->idx_stride * l->max_primitives) >> 1);
+   tu_cs_emit(cs, 0);
+   tu_cs_emit(cs, l->vtx_stride * l->max_vertices);
+   tu_cs_emit(cs, 0);
+   tu_cs_emit(cs, l->prim_stride * l->max_primitives);
+   tu_cs_emit(cs, 0);
+   tu_cs_emit(cs, l->writes_cull_primitive ? 32 : 0);
+   tu_cs_emit(cs, 0);
+   tu_cs_emit(cs, l->max_vertices);
+   tu_cs_emit(cs, l->max_primitives);
+   tu_cs_emit(cs, A8XX_MESH_SHADER_17_MESHSHADEREN |
+                  COND(l->writes_viewport, A8XX_MESH_SHADER_17_VIEW) |
+                  COND(tu8_mesh_layer_written(l), A8XX_MESH_SHADER_17_LAYER) |
+                  COND(l->writes_shading_rate, A8XX_MESH_SHADER_17_SHADINGRATE));
+   tu_cs_emit(cs, task ? tu8_mesh_ndrange(task->variant) : 0);
+   tu_cs_emit(cs, tu8_mesh_ndrange(mesh->variant));
+}
+
+static uint32_t
+tu8_mesh_vs_state_size(const struct tu_mesh_layout *l)
+{
+   return 3 * l->num_vtx_regs + (l->num_prim_attrs ? 6 : 0) + 128;
+}
+
+uint32_t
+tu8_mesh_program_state_size(const struct tu_mesh_layout *l,
+                            uint32_t fs_dwords)
+{
+   return 2 * TU8_MESH_PASSTHROUGH_VS_DWORDS + tu8_mesh_vs_state_size(l) +
+          fs_dwords + 512 + TU8_MESH_DESCRIPTOR_DWORDS;
+}
+
+/* All the graphics state of a native mesh pipeline goes into a single
+ * stream executed as the binning vertex state: the passthrough vertex
+ * stage, the fragment shader state, VPC and vertex fetch. The vertex, VPC
+ * and fragment draw states are left empty.
+ */
+void
+tu8_emit_mesh_program_state(struct tu_cs *sub_cs, struct tu_program_state *prog,
+                            const struct tu_mesh_layout *l,
+                            const struct tu_shader *task,
+                            const struct tu_shader *mesh,
+                            struct tu_shader *fs_shader,
+                            struct tu_draw_state fs_state,
+                            const struct ir3_shader_variant *fs, bool real_fs)
+{
+   struct tu_cs_memory binary;
+   VkResult result = tu_cs_alloc(sub_cs, 1, TU8_MESH_PASSTHROUGH_VS_DWORDS,
+                                 &binary);
+   if (result != VK_SUCCESS)
+      return;
+   memset(binary.map, 0, TU8_MESH_PASSTHROUGH_VS_DWORDS * sizeof(uint32_t));
+   /* end */
+   binary.map[1] = 0x03000000;
+
+   uint32_t fs_dwords = real_fs ? fs_state.size : 0;
+   struct tu8_mesh_pa pa = tu8_mesh_pa(l, fs);
+   struct tu_cs cs;
+
+   tu_cs_begin_sub_stream(sub_cs, tu8_mesh_vs_state_size(l) + fs_dwords + 512,
+                          &cs);
+   tu8_emit_mesh_vs_outputs(&cs, l, mesh->variant, mesh->view_mask,
+                            binary.iova, &pa);
+   if (fs_dwords) {
+      const uint32_t *fs_map = (const uint32_t *)
+         ((char *) tu_suballoc_bo_map(&fs_shader->bo) +
+          (fs_state.iova - fs_shader->bo.iova));
+      tu_cs_emit_array(&cs, fs_map, fs_dwords);
+   }
+   tu8_emit_mesh_vpc(&cs, l, fs, &pa);
+   tu8_emit_mesh_vs_fetch(&cs, l);
+   prog->vs_binning_state = tu_cs_end_draw_state(sub_cs, &cs);
+
+   prog->vs_state = (struct tu_draw_state) {};
+   prog->vpc_state = (struct tu_draw_state) {};
+   prog->fs_state = (struct tu_draw_state) {};
+
+   tu_cs_begin_sub_stream(sub_cs, TU8_MESH_DESCRIPTOR_DWORDS, &cs);
+   tu8_emit_mesh_descriptor(&cs, l, task, mesh, real_fs);
+   prog->mesh_shader_descriptor = tu_cs_end_draw_state(sub_cs, &cs).iova;
 }
 
 static bool
@@ -2805,7 +3443,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
    const struct ir3_shader_variant *fs = variants[MESA_SHADER_FRAGMENT];
 
    tu_cs_begin_sub_stream(sub_cs, 512, &prog_cs);
-   tu6_emit_vpc<CHIP>(&prog_cs, vs, hs, ds, gs, fs, shaders[MESA_SHADER_MESH] ? &per_prim : NULL);
+   tu6_emit_vpc<CHIP>(&prog_cs, vs, hs, ds, gs, fs, shaders[MESA_SHADER_MESH] ? &per_prim : NULL, NULL);
    prog->vpc_state = tu_cs_end_draw_state(sub_cs, &prog_cs);
 
    const struct ir3_shader_variant *last_variant;

@@ -226,6 +226,9 @@ struct tu_shader
 
    /* Mesh and task shaders compiled to compute. */
    struct tu_mesh_state cmesh;
+
+   /* Output layout of a native mesh shader. */
+   struct tu_mesh_layout aqe_layout;
 };
 
 /* Whether a mesh shader runs on the hardware mesh pipeline. Mesh and task
@@ -316,6 +319,9 @@ tu_nir_mesh_aqe_link_fs(nir_shader *mesh, const nir_shader *fs,
 void
 tu_mesh_aqe_fs_key(const struct tu_mesh_layout *layout,
                    struct ir3_shader_key *key);
+
+uint32_t
+tu_fs_sysval_regs(const struct ir3_shader_variant *fs);
 
 nir_shader *
 tu_spirv_to_nir(struct tu_device *dev,

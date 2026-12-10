@@ -355,6 +355,15 @@ tu6_emit_dynamic_offset(struct tu_cs *cs,
                         const struct tu_shader *shader,
                         const struct tu_program_state *program);
 
+/* VPC linking of the passthrough vertex stage of a native mesh pipeline:
+ * every output keeps the location of its register, and the slots in
+ * direct_slots are passed to VPC without a link entry.
+ */
+struct tu_mesh_vpc {
+   uint64_t direct_slots;
+   uint8_t first_loc;
+};
+
 template <chip CHIP>
 void
 tu6_emit_vpc(struct tu_cs *cs,
@@ -363,7 +372,27 @@ tu6_emit_vpc(struct tu_cs *cs,
              const struct ir3_shader_variant *ds,
              const struct ir3_shader_variant *gs,
              const struct ir3_shader_variant *fs,
-             const struct tu_per_prim_layout *per_prim);
+             const struct tu_per_prim_layout *per_prim,
+             const struct tu_mesh_vpc *mesh);
+
+/* Size of the native mesh shader descriptor in dwords. */
+#define TU8_MESH_DESCRIPTOR_DWORDS 20
+
+/* Command stream space used by tu8_emit_mesh_program_state() in dwords. */
+uint32_t
+tu8_mesh_program_state_size(const struct tu_mesh_layout *layout,
+                            uint32_t fs_dwords);
+
+void
+tu8_emit_mesh_program_state(struct tu_cs *sub_cs,
+                            struct tu_program_state *prog,
+                            const struct tu_mesh_layout *layout,
+                            const struct tu_shader *task,
+                            const struct tu_shader *mesh,
+                            struct tu_shader *fs_shader,
+                            struct tu_draw_state fs_state,
+                            const struct ir3_shader_variant *fs,
+                            bool real_fs);
 
 void
 tu_fill_render_pass_state(struct vk_render_pass_state *rp,

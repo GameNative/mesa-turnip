@@ -704,16 +704,13 @@ TU_GENX(tu_emit_cache_flush_renderpass);
 
 template <chip CHIP>
 static void
-emit_vpc_attr_buf(struct tu_cs *cs, struct tu_device *dev, bool gmem)
+emit_vpc_attr_buf(struct tu_cs *cs, struct tu_device *dev,
+                  const struct fd6_gmem_config *cfg)
 {
    if (!dev->physical_device->info->props.has_gmem_vpc_attr_buf)
       return;
 
    tu_crb crb(cs, 9);
-
-   const struct fd6_gmem_config *cfg = gmem ?
-      &dev->physical_device->config_gmem :
-      &dev->physical_device->config_sysmem;
 
    crb.add(VPC_ATTR_BUF_GMEM_SIZE(CHIP, cfg->vpc_attr_buf_size));
    crb.add(VPC_ATTR_BUF_GMEM_BASE(CHIP, cfg->vpc_attr_buf_offset));
@@ -731,7 +728,8 @@ emit_vpc_attr_buf(struct tu_cs *cs, struct tu_device *dev, bool gmem)
 
 template <chip CHIP>
 static void
-emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
+emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev,
+                 const struct fd6_gmem_config *cfg, bool gmem)
 {
    /* The CCUs are a cache that allocates memory from GMEM while facilitating
     * framebuffer caching for sysmem rendering. The CCU is split into two parts,
@@ -755,10 +753,6 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
     * end of GMEM for the color CCU or color + depth CCU. The GMEM size
     * available to the GMEM layout calculations is adjusted accordingly.
     */
-   const struct fd6_gmem_config *cfg = gmem ?
-      &dev->physical_device->config_gmem :
-      &dev->physical_device->config_sysmem;
-
    uint32_t color_offset = cfg->color_ccu_offset;
    uint32_t color_offset_hi = color_offset >> 21;
    color_offset &= 0x1fffff;
@@ -800,6 +794,34 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
          .color_offset = color_offset
       ));
    }
+}
+
+/* GMEM layout of sysmem rendering with native mesh draws: the color CCU
+ * starts at TU8_MESH_GMEM_END, and the GMEM below the vertex attribute
+ * buffer and the depth CCU is left to the mesh varyings.
+ */
+static struct fd6_gmem_config
+tu8_mesh_ccu_config(const struct tu_physical_device *pdev)
+{
+   const struct fd6_gmem_config *gmem = &pdev->config_gmem;
+   const struct fd6_gmem_config *sysmem = &pdev->config_sysmem;
+   unsigned num_ccu = pdev->info->num_ccu;
+
+   return (struct fd6_gmem_config) {
+      .color_ccu_offset = TU8_MESH_GMEM_END,
+      .depth_ccu_offset = num_ccu * gmem->vpc_attr_buf_size,
+      .vpc_attr_buf_size = gmem->vpc_attr_buf_size,
+      .vpc_attr_buf_offset = 0,
+      .vpc_pos_buf_size = align(gmem->vpc_pos_buf_size, 0x4000),
+      .vpc_pos_buf_offset = num_ccu * sysmem->color_cache_size +
+                            TU8_MESH_GMEM_END,
+      .vpc_bv_pos_buf_size = gmem->vpc_bv_pos_buf_size,
+      .vpc_bv_pos_buf_offset = gmem->vpc_bv_pos_buf_offset,
+      .depth_cache_fraction = sysmem->depth_cache_fraction,
+      .color_cache_fraction = sysmem->color_cache_fraction,
+      .depth_cache_size = sysmem->depth_cache_size,
+      .color_cache_size = sysmem->color_cache_size,
+   };
 }
 
 /* Cache flushes for things that use the color/depth read/write path (i.e.
@@ -846,13 +868,24 @@ tu_emit_cache_flush_ccu(struct tu_cmd_buffer *cmd_buffer,
    tu_emit_cache_flush<CHIP>(cmd_buffer);
 
    if (ccu_state != cmd_buffer->state.ccu_state) {
-      emit_rb_ccu_cntl<CHIP>(cs, cmd_buffer->device,
+      const struct tu_physical_device *pdev = cmd_buffer->device->physical_device;
+      struct fd6_gmem_config mesh_cfg;
+      const struct fd6_gmem_config *cfg;
+      if (ccu_state == TU_CMD_CCU_GMEM) {
+         cfg = &pdev->config_gmem;
+      } else if (ccu_state == TU_CMD_CCU_SYSMEM_MESH) {
+         mesh_cfg = tu8_mesh_ccu_config(pdev);
+         cfg = &mesh_cfg;
+      } else {
+         cfg = &pdev->config_sysmem;
+      }
+
+      emit_rb_ccu_cntl<CHIP>(cs, cmd_buffer->device, cfg,
                              ccu_state == TU_CMD_CCU_GMEM);
       if (cmd_buffer->device->physical_device->info->props.has_gmem_vpc_attr_buf) {
          tu7_thread_control(cs, CP_SET_THREAD_BOTH);
 
-         emit_vpc_attr_buf<CHIP>(cs, cmd_buffer->device,
-                                 ccu_state == TU_CMD_CCU_GMEM);
+         emit_vpc_attr_buf<CHIP>(cs, cmd_buffer->device, cfg);
 
          tu7_set_thread_br_patchpoint(cmd_buffer, cs, false);
       }
@@ -2484,8 +2517,8 @@ tu_emit_bin_preamble(struct tu_device *dev, struct tu_cs *cs, bool bv)
    tu6_init_static_regs<CHIP>(dev, cs);
 
    if (!bv)
-      emit_rb_ccu_cntl<CHIP>(cs, dev, true);
-   emit_vpc_attr_buf<CHIP>(cs, dev, true);
+      emit_rb_ccu_cntl<CHIP>(cs, dev, &dev->physical_device->config_gmem, true);
+   emit_vpc_attr_buf<CHIP>(cs, dev, &dev->physical_device->config_gmem);
 
    if (CHIP >= A7XX && !bv) {
       tu7_emit_tile_render_begin_regs<CHIP>(cs);
@@ -2600,8 +2633,10 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    tu6_init_static_regs<CHIP>(cmd->device, cs);
    tu_init_hw_rp<CHIP>(cs);
 
-   emit_rb_ccu_cntl<CHIP>(cs, cmd->device, false);
-   emit_vpc_attr_buf<CHIP>(cs, cmd->device, false);
+   emit_rb_ccu_cntl<CHIP>(cs, cmd->device,
+                          &cmd->device->physical_device->config_sysmem, false);
+   emit_vpc_attr_buf<CHIP>(cs, cmd->device,
+                           &cmd->device->physical_device->config_sysmem);
    cmd->state.ccu_state = TU_CMD_CCU_SYSMEM;
 
    tu_disable_draw_states(cmd, cs);
@@ -10239,6 +10274,277 @@ tu_aqe_draw_mesh_tasks_indirect_count(
    }
 
    tu_aqe_draw_end<CHIP>(cmd, cs);
+}
+
+
+/* Native A8XX mesh draws: the AQE runs the task and mesh shaders and feeds
+ * the vertex and primitive records they write to the passthrough vertex
+ * stage of the pipeline.
+ */
+
+/* Shared constants holding the draw id and the view index. */
+#define TU8_MESH_CONST_DRAW_ID 0x48
+#define TU8_MESH_CONST_VIEW    0x49
+
+/* Sub-buffers of the mesh_aqe_memory BO. */
+#define TU8_MESH_INDEX_OFFSET      0x0
+#define TU8_MESH_INDEX_SIZE        0x1800000
+#define TU8_MESH_VIS_OFFSET        0x1800000
+#define TU8_MESH_VIS_SIZE          0x40000
+#define TU8_MESH_PAYLOAD_OFFSET    0x1850000
+#define TU8_MESH_PAYLOAD_SIZE      0x800000
+#define TU8_MESH_COUNT_OFFSET      0x204f000
+#define TU8_MESH_COUNT_SIZE        0x3000
+/* Two primitive count buffers, used by alternating dispatches. */
+#define TU8_MESH_PRIM_COUNT_OFFSET 0x2052000
+#define TU8_MESH_PRIM_COUNT_SIZE   0x10000
+
+#define TU8_MESH_GMEM_BUDGET       0xf00000
+
+/* Size of tu8_emit_mesh_view_state() in dwords. */
+static unsigned
+tu8_mesh_view_state_dwords(uint32_t view_mask)
+{
+   return view_mask ? 8 : 2;
+}
+
+/* Size of an indirect tu8_emit_mesh_dispatch() in dwords. */
+#define TU8_MESH_DISPATCH_INDIRECT_DWORDS 31
+
+static bool
+tu8_mesh_bo_init(struct tu_cmd_buffer *cmd)
+{
+   struct tu_device *dev = cmd->device;
+   VkResult result = VK_SUCCESS;
+
+   mtx_lock(&dev->mutex);
+   if (!dev->mesh_bo) {
+      struct tu_bo *bo;
+      result = tu_bo_init_new(dev, NULL, &bo, TU_MESH_SYSMEM_BUFFER_SIZE,
+                              (enum tu_bo_alloc_flags)(TU_BO_ALLOC_ALLOW_DUMP |
+                                                       TU_BO_ALLOC_INTERNAL_RESOURCE),
+                              "mesh_aqe_memory");
+      if (result == VK_SUCCESS) {
+         result = tu_bo_map(dev, bo, NULL);
+         if (result == VK_SUCCESS) {
+            memset(bo->map, 0, TU_MESH_SYSMEM_BUFFER_SIZE);
+            p_atomic_set(&dev->mesh_bo, bo);
+         } else {
+            tu_bo_finish(dev, bo);
+         }
+      }
+   }
+   mtx_unlock(&dev->mutex);
+
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return false;
+   }
+
+   return true;
+}
+
+template <chip CHIP>
+static const struct tu_mesh_layout *
+tu8_mesh_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   const struct tu_shader *mesh = cmd->state.shaders[MESA_SHADER_MESH];
+   const struct tu_mesh_layout *l = &mesh->aqe_layout;
+
+   cmd->state.rp.has_mesh = true;
+
+   if (!tu8_mesh_bo_init(cmd))
+      return NULL;
+
+   tu6_draw_common<CHIP>(cmd, cs, false, 0);
+
+   /* The passthrough vertex stage brings its own vertex fetch state, and all
+    * of the program state is in the binning vertex state, which runs in
+    * every pass.
+    */
+   const struct tu_draw_state *program = &cmd->state.program->vs_binning_state;
+   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 6);
+   tu_cs_emit(cs, CP_SET_DRAW_STATE__0_COUNT(0) |
+                  CP_SET_DRAW_STATE__0_DISABLE |
+                  CP_SET_DRAW_STATE__0_BINNING |
+                  CP_SET_DRAW_STATE__0_GMEM |
+                  CP_SET_DRAW_STATE__0_SYSMEM |
+                  CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_DYNAMIC +
+                                                TU_DYNAMIC_STATE_VERTEX_INPUT));
+   tu_cs_emit_qw(cs, 0);
+   tu_cs_emit(cs, CP_SET_DRAW_STATE__0_COUNT(program->size) |
+                  CP_SET_DRAW_STATE__0_DIRTY |
+                  CP_SET_DRAW_STATE__0_GMEM |
+                  CP_SET_DRAW_STATE__0_SYSMEM |
+                  CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_VS_BINNING) |
+                  COND(!program->size || !program->iova,
+                       CP_SET_DRAW_STATE__0_DISABLE));
+   tu_cs_emit_qw(cs, program->iova);
+
+   bool provoking_vtx_last =
+      cmd->vk.dynamic_graphics_state.rs.provoking_vertex ==
+      VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+   uint32_t pc_cntl = PC_CNTL(CHIP, .provoking_vtx_last = provoking_vtx_last,
+                              .d3d_vertex_ordering = !provoking_vtx_last).value;
+   tu_cs_emit_regs(cs, PC_CNTL(CHIP, .dword = pc_cntl));
+   tu_cs_emit_regs(cs, VPC_PC_CNTL(CHIP, .dword = pc_cntl));
+
+   uint32_t view_mask = mesh->view_mask;
+   unsigned views = util_last_bit(view_mask);
+   tu_cs_emit_regs(cs, PC_STEREO_RENDERING_CNTL(CHIP,
+      .enable = views > 1,
+      .disablemultipos = views > 1,
+      .views = views > 1 ? views : 0));
+   if (view_mask) {
+      tu_cs_emit_regs(cs, PC_STEREO_RENDERING_VIEWMASK(CHIP, view_mask));
+      tu_cs_emit_regs(cs, VPC_STEREO_RENDERING_VIEWMASK(CHIP, view_mask));
+   }
+
+   tu_cs_emit_regs(cs, VPC_MESH_CNTL(CHIP,
+      .meshshaderen = true,
+      .view = l->writes_viewport,
+      .layer = (l->writes_layer & 1) || l->layer_from_view,
+      .shadingrate = l->writes_shading_rate));
+
+   if (l->verts_per_prim == 1)
+      tu_cs_emit_regs(cs, A6XX_VFD_CNTL_6(.unknown = 0xfc00));
+
+   return l;
+}
+
+template <chip CHIP>
+static void
+tu8_mesh_draw_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   tu_cs_emit_regs(cs, VPC_MESH_CNTL(CHIP, 0));
+
+   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + TU_DYNAMIC_STATE_VERTEX_INPUT,
+                         cmd->state.dynamic_state[TU_DYNAMIC_STATE_VERTEX_INPUT]);
+
+   trace_end_draw(&cmd->rp_trace, cs);
+}
+
+template <chip CHIP>
+static void
+tu8_emit_mesh_view_state(struct tu_cs *cs, uint32_t view_mask, uint32_t view,
+                         uint32_t draw_id)
+{
+   tu_cs_emit_regs(cs, SP_SHARED_CONSTANT_GFX_REG(CHIP, TU8_MESH_CONST_DRAW_ID,
+                                                  draw_id));
+
+   if (view_mask) {
+      tu_cs_emit_regs(cs, SP_SHARED_CONSTANT_GFX_REG(CHIP, TU8_MESH_CONST_VIEW,
+                                                     view));
+      tu_cs_emit_regs(cs, PC_STEREO_RENDERING_VIEWMASK(CHIP, 1u << view));
+      tu_cs_emit_regs(cs, VPC_STEREO_RENDERING_VIEWMASK(CHIP, 1u << view));
+   }
+}
+
+/* GMEM space for the vertex and primitive varyings of one dispatch, and the
+ * number of meshes the AQE runs per chunk.
+ */
+struct tu8_mesh_chunks {
+   uint32_t mesh_per_chunk;
+   uint32_t varying_size;
+   uint32_t prim_varying_size;
+};
+
+static struct tu8_mesh_chunks
+tu8_mesh_chunks(const struct tu_mesh_layout *l, bool direct,
+                uint32_t x, uint32_t y, uint32_t z)
+{
+   uint64_t vtx = (uint64_t) l->vtx_stride * l->max_vertices;
+   uint64_t prim = (uint64_t) l->prim_stride * l->max_primitives;
+   bool special = ((l->writes_layer | l->layer_from_view | l->writes_viewport |
+                    l->writes_cull_primitive | l->writes_primitive_id |
+                    l->reads_draw_id) & 1) ||
+                  l->reads_num_workgroups || l->clip_mask || l->cull_mask;
+   bool fits = (vtx << 13) + (prim << 13) <= TU8_MESH_GMEM_BUDGET;
+
+   uint64_t chunk = 0, vtx_size, prim_size;
+   if (special && fits) {
+      vtx_size = vtx << 13;
+      prim_size = prim << 13;
+   } else if (l->num_prim_attrs || l->verts_per_prim != 1) {
+      uint64_t size = vtx + prim;
+      if (size == 0) {
+         vtx_size = prim_size = 0;
+      } else if (size < 0x781) {
+         chunk = 0x2000;
+         vtx_size = vtx << 13;
+         prim_size = prim << 13;
+      } else {
+         chunk = (TU8_MESH_GMEM_BUDGET / size) & 0xfffffe;
+         vtx_size = vtx * chunk;
+         prim_size = prim * chunk;
+      }
+   } else {
+      uint64_t regs = (uint64_t) l->num_vtx_regs * l->max_vertices;
+      vtx_size = regs >= 0x78 ? TU8_MESH_GMEM_BUDGET : regs << 17;
+      prim_size = 0;
+   }
+
+   if (direct && l->num_prim_attrs && (uint64_t) x * y * z > 0x2000)
+      vtx_size = prim_size = TU8_MESH_GMEM_BUDGET / 2;
+
+   return (struct tu8_mesh_chunks) {
+      .mesh_per_chunk = chunk ? (uint32_t) (chunk >> 1) : 0x1000,
+      .varying_size = (uint32_t) vtx_size,
+      .prim_varying_size = (uint32_t) prim_size,
+   };
+}
+
+/* Emits a CP_AQE_COMMAND mesh dispatch: direct with the group counts when
+ * indirect_iova is 0. Consecutive dispatches alternate between two
+ * primitive count buffers.
+ */
+template <chip CHIP>
+static void
+tu8_emit_mesh_dispatch(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                       const struct tu_mesh_layout *l,
+                       uint32_t x, uint32_t y, uint32_t z,
+                       uint64_t indirect_iova, unsigned parity)
+{
+   uint64_t descriptor = cmd->state.program->mesh_shader_descriptor;
+   uint64_t bo = cmd->device->mesh_bo->iova;
+   uint64_t gmem_end = cmd->device->physical_device->gmem_base +
+                       TU8_MESH_GMEM_END;
+   struct tu8_mesh_chunks chunks =
+      tu8_mesh_chunks(l, !indirect_iova, x, y, z);
+
+   if (!indirect_iova) {
+      tu_cs_emit_pkt7(cs, CP_AQE_COMMAND, 31);
+      tu_cs_emit(cs, CP_AQE_COMMAND_0_OPCODE(AQE_DISPATCH_MESH));
+      tu_cs_emit(cs, x);
+      tu_cs_emit(cs, y);
+      tu_cs_emit(cs, z);
+   } else {
+      tu_cs_emit_pkt7(cs, CP_AQE_COMMAND, 30);
+      tu_cs_emit(cs, CP_AQE_COMMAND_0_OPCODE(AQE_DISPATCH_MESH_INDIRECT));
+      tu_cs_emit_qw(cs, indirect_iova);
+   }
+
+   tu_cs_emit_qw(cs, descriptor);
+   tu_cs_emit(cs, descriptor >> 32);
+   tu_cs_emit(cs, cmd->state.prim_queries_started);
+   tu_cs_emit(cs, 0x100); /* task shaders per chunk */
+   tu_cs_emit(cs, chunks.mesh_per_chunk);
+   tu_cs_emit_qw(cs, bo + TU8_MESH_PRIM_COUNT_OFFSET +
+                     (uint64_t) (parity & 1) * TU8_MESH_PRIM_COUNT_SIZE);
+   tu_cs_emit(cs, TU8_MESH_PRIM_COUNT_SIZE);
+   tu_cs_emit_qw(cs, bo + TU8_MESH_INDEX_OFFSET);
+   tu_cs_emit(cs, TU8_MESH_INDEX_SIZE);
+   tu_cs_emit_qw(cs, gmem_end - chunks.prim_varying_size - chunks.varying_size);
+   tu_cs_emit(cs, chunks.varying_size);
+   tu_cs_emit_qw(cs, gmem_end - chunks.prim_varying_size);
+   tu_cs_emit(cs, chunks.prim_varying_size);
+   tu_cs_emit_qw(cs, bo + TU8_MESH_VIS_OFFSET);
+   tu_cs_emit(cs, TU8_MESH_VIS_SIZE);
+   tu_cs_emit_qw(cs, bo + TU8_MESH_PAYLOAD_OFFSET);
+   tu_cs_emit(cs, TU8_MESH_PAYLOAD_SIZE);
+   tu_cs_emit_qw(cs, bo + TU8_MESH_COUNT_OFFSET);
+   tu_cs_emit(cs, TU8_MESH_COUNT_SIZE);
 }
 
 /* Devices without HW multiview emulate it by replaying every draw once per

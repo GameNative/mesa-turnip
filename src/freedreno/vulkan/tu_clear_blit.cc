@@ -1236,7 +1236,7 @@ r3d_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs, enum r3d_type type,
       tu_cs_emit_regs(cs, VPC_PC_CNTL(CHIP));
    }
 
-   tu6_emit_vpc<CHIP>(cs, vs, NULL, NULL, NULL, fs, NULL);
+   tu6_emit_vpc<CHIP>(cs, vs, NULL, NULL, NULL, fs, NULL, NULL);
 
    if (CHIP >= A7XX) {
       tu_cs_emit_regs(cs, SP_RENDER_CNTL(CHIP, .fs_disable = false));

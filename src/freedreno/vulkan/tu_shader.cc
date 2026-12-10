@@ -2782,6 +2782,34 @@ tu6_tex_opc_to_prefetch_cmd(opc_t tex_opc)
    }
 }
 
+/* Number of registers the hardware fills with fragment system values. */
+uint32_t
+tu_fs_sysval_regs(const struct ir3_shader_variant *fs)
+{
+   uint32_t sysval_regs = 0;
+
+   for (unsigned i = 0; i < IJ_COUNT; i++) {
+      uint32_t regid =
+         ir3_find_sysval_regid(fs, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL + i);
+      if (VALIDREG(regid))
+         sysval_regs += i == IJ_PERSP_CENTER_RHW ? 1 : 2;
+   }
+
+   for (gl_system_value sysval : { SYSTEM_VALUE_FRONT_FACE,
+                                   SYSTEM_VALUE_SAMPLE_ID,
+                                   SYSTEM_VALUE_SAMPLE_MASK_IN,
+                                   SYSTEM_VALUE_FRAG_SHADING_RATE }) {
+      if (VALIDREG(ir3_find_sysval_regid(fs, sysval)))
+         sysval_regs += 1;
+   }
+
+   /* gl_FragCoord.xy and .zw */
+   if (VALIDREG(ir3_find_sysval_regid(fs, SYSTEM_VALUE_FRAG_COORD)))
+      sysval_regs += 4;
+
+   return sysval_regs;
+}
+
 template <chip CHIP>
 static void
 tu6_emit_fs_inputs(struct tu_cs *cs, const struct ir3_shader_variant *fs)
@@ -2862,29 +2890,8 @@ tu6_emit_fs_inputs(struct tu_cs *cs, const struct ir3_shader_variant *fs)
    }
 
    if (CHIP >= A7XX) {
-      uint32_t sysval_regs = 0;
-      for (unsigned i = 0; i < ARRAY_SIZE(ij_regid); i++) {
-         if (VALIDREG(ij_regid[i])) {
-            if (i == IJ_PERSP_CENTER_RHW)
-               sysval_regs += 1;
-            else
-               sysval_regs += 2;
-         }
-      }
-
-      for (uint32_t sysval : { face_regid, samp_id_regid, smask_in_regid,
-                               shading_rate_regid }) {
-         if (VALIDREG(sysval))
-            sysval_regs += 1;
-      }
-
-      for (uint32_t sysval : { coord_regid, zwcoord_regid }) {
-         if (VALIDREG(sysval))
-            sysval_regs += 2;
-      }
-
       tu_cs_emit_regs(cs, SP_PS_CNTL_1(CHIP,
-         .sysval_regs_count = sysval_regs,
+         .sysval_regs_count = tu_fs_sysval_regs(fs),
          .defer_wave_alloc_dis = true,
          .evict_buf_mode = 1,
          .wave_pair_mode = fs->compiler->info->props.has_fs_wave_pair_mode
@@ -3543,7 +3550,7 @@ tu_upload_shader(struct tu_device *dev,
          &sub_cs, v->type, binning, &pvtmem_config, hw_view_mask,
          binning_iova, false);
       /* emit an empty VPC */
-      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, binning, NULL, NULL, NULL, NULL, NULL);
+      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, binning, NULL, NULL, NULL, NULL, NULL, NULL);
       shader->binning_state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
    }
 
@@ -3554,7 +3561,7 @@ tu_upload_shader(struct tu_device *dev,
          &sub_cs, v->type, safe_const_binning, &pvtmem_config, hw_view_mask,
          safe_const_binning_iova, false);
       /* emit an empty VPC */
-      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, safe_const_binning, NULL, NULL, NULL, NULL, NULL);
+      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, safe_const_binning, NULL, NULL, NULL, NULL, NULL, NULL);
       shader->safe_const_binning_state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
    }
 
@@ -3565,12 +3572,12 @@ tu_upload_shader(struct tu_device *dev,
     */
    if (v->type == MESA_SHADER_GEOMETRY) {
       tu_cs_begin_sub_stream(&shader->cs, vpc_size, &sub_cs);
-      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, v, NULL, NULL);
+      TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, v, NULL, NULL, NULL);
       shader->binning_state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
 
       if (safe_const) {
          tu_cs_begin_sub_stream(&shader->cs, vpc_size, &sub_cs);
-         TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, safe_const, NULL, NULL);
+         TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, safe_const, NULL, NULL, NULL);
          shader->safe_const_binning_state =
             tu_cs_end_draw_state(&shader->cs, &sub_cs);
       }
