@@ -625,7 +625,7 @@ struct fd_dev_info {
        * integer in the texture unit (ARRAYCOORDROUNDMODE = ROUND_FLOAT_TO_INT,
        * plus bit 16, which is set together with it).
        */
-      bool tpl1_array_coord_round;
+      bool tpl1_mode_cntl_unk16;
 
       /* The texture unit rounds array indices itself, so the compiler must
        * not add 0.5 to them.

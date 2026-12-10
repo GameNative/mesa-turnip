@@ -1783,7 +1783,7 @@ add_gpus([
         CHIP.A8XX,
         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2, a8xx_vpc_cache_lg,
          GPUProps(shading_rate_matches_vk = True,
-                  tpl1_array_coord_round = True,
+                  tpl1_mode_cntl_unk16 = True,
                   has_array_index_rounding = True,
                   has_native_64b_image_umax = True,
                   has_cat4_rpt_quirk = True,
