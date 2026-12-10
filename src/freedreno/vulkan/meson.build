@@ -39,6 +39,7 @@ libtu_files = files(
   'tu_buffer_view.cc',
   'tu_clear_blit.cc',
   'tu_cmd_buffer.cc',
+  'tu_copy_memory_indirect.cc',
   'tu_cs_breadcrumbs.cc',
   'tu_cs.cc',
   'tu_device.cc',
@@ -92,6 +93,7 @@ libtu_files += custom_target(
 )
 
 subdir('bvh')
+subdir('shaders')
 
 libtu_includes = [
     inc_include,
@@ -201,7 +203,7 @@ endif
 
 libvulkan_freedreno = shared_library(
   'vulkan_freedreno',
-  [libtu_files, tu_drirc, tu_entrypoints, tu_tracepoints, freedreno_xml_header_files, sha1_h, u_format_pack_h, bvh_spv],
+  [libtu_files, tu_drirc, tu_entrypoints, tu_tracepoints, freedreno_xml_header_files, sha1_h, u_format_pack_h, bvh_spv, tu_meta_spv],
   include_directories : libtu_includes,
   link_with : [
     libfreedreno_ir3,

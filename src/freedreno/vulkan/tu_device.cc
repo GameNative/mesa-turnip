@@ -230,6 +230,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_calibrated_timestamps = has_calibrated_timestamps,
       .KHR_compute_shader_derivatives = true,
       .KHR_copy_commands2 = true,
+      .KHR_copy_memory_indirect = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
       .KHR_deferred_host_operations = true,
@@ -610,6 +611,10 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* VK_KHR_compute_shader_derivatives */
    features->computeDerivativeGroupQuads = pdevice->info->chip >= 7;
    features->computeDerivativeGroupLinear = true;
+
+   /* VK_KHR_copy_memory_indirect */
+   features->indirectMemoryCopy = true;
+   features->indirectMemoryToImageCopy = false;
 
    /* VK_KHR_dynamic_rendering_local_read */
    features->dynamicRenderingLocalRead = true;
@@ -1360,6 +1365,10 @@ tu_get_properties(struct tu_physical_device *pdevice,
 
    /* VK_KHR_compute_shader_derivatives */
    props->meshAndTaskShaderDerivatives = false;
+
+   /* VK_KHR_copy_memory_indirect */
+   props->supportedQueues = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+                            VK_QUEUE_TRANSFER_BIT;
 
    /* VK_KHR_fragment_shading_rate */
    if (pdevice->info->props.has_attachment_shading_rate) {
