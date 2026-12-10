@@ -86,7 +86,9 @@ enum tu_cmd_dirty_bits
    TU_CMD_DIRTY_MESH = BIT(20),
 
    /* all draw states were disabled and need to be re-enabled: */
-   TU_CMD_DIRTY_DRAW_STATE = BIT(20)
+   TU_CMD_DIRTY_DRAW_STATE = BIT(20),
+
+   TU_CMD_DIRTY_DYNAMIC_FEEDBACK = BIT(21)
 };
 
 /* There are only three cache domains we have to care about: the CCU, or
@@ -905,6 +907,17 @@ void tu_dispatch_unaligned(VkCommandBuffer commandBuffer,
 void tu_dispatch_unaligned_indirect(VkCommandBuffer commandBuffer,
                                     VkDeviceAddress size_addr);
 
+struct tu_saved_compute_state {
+   uint32_t push_constants[MAX_PUSH_CONSTANTS_SIZE / 4];
+   struct tu_shader *compute_shader;
+};
+
+void tu_save_compute_state(struct tu_cmd_buffer *cmd,
+                           struct tu_saved_compute_state *state);
+
+void tu_restore_compute_state(struct tu_cmd_buffer *cmd,
+                              struct tu_saved_compute_state *state);
+
 void tu_write_buffer_cp(VkCommandBuffer commandBuffer,
                         VkDeviceAddress addr,
                         void *data, uint32_t size);
@@ -961,6 +974,25 @@ void
 tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state);
 
 bool tu_enable_fdm_offset(struct tu_cmd_buffer *cmd);
+
+static inline VkImageAspectFlags
+tu_dynamic_input_attachment_feedback_aspects(struct tu_cmd_buffer *cmd, const struct tu_shader *fs, unsigned input_idx)
+{
+   if (!(fs->fs.dynamic_input_attachments_used & (1u << input_idx)))
+      return VK_IMAGE_ASPECT_NONE;
+
+   const struct tu_subpass *subpass = cmd->state.subpass;
+
+   /* TODO: Track input attachment usage across the secondaries and only take the feedback path if needed. */
+   if (!subpass->input_attachments)
+      return VK_IMAGE_ASPECT_FLAG_BITS_MAX_ENUM;
+
+   uint32_t a = subpass->input_attachments[input_idx].attachment;
+   if (a == VK_ATTACHMENT_UNUSED)
+      return VK_IMAGE_ASPECT_NONE;
+
+   return cmd->state.pass->attachments[a].assume_input_attachment_feedback;
+}
 
 typedef void (*tu_fdm_bin_apply_t)(struct tu_cmd_buffer *cmd,
                                    struct tu_cs *cs,

@@ -753,6 +753,19 @@ tu6_vpc_varying_mode(const struct ir3_shader_variant *fs,
    return util_bitcount(compmask) * 2;
 }
 
+static void
+tu6_set_vpc_varying_mode(uint32_t *interp_modes, uint32_t *ps_repl_modes,
+                         uint32_t *interp_regs, unsigned loc,
+                         enum a6xx_varying_interp_mode mode)
+{
+   unsigned n = loc * 2 / 32;
+   unsigned shift = loc * 2 % 32;
+
+   interp_modes[n] = (interp_modes[n] & ~(3u << shift)) | (mode << shift);
+   ps_repl_modes[n] &= ~(3u << shift);
+   *interp_regs = MAX2(*interp_regs, n + 1);
+}
+
 template <chip CHIP>
 static void
 tu6_emit_vpc_varying_modes(struct tu_cs *cs,
@@ -787,6 +800,28 @@ tu6_emit_vpc_varying_modes(struct tu_cs *cs,
             ps_repl_modes[n] |= ps_repl_mode >> shift;
          }
          interp_regs = MAX2(interp_regs, n + 1);
+      }
+   }
+
+   if (CHIP >= A8XX && fs && fs->bary_coord) {
+      /* The 4th component of the barycentric coordinate locations. */
+      tu6_set_vpc_varying_mode(interp_modes, ps_repl_modes, &interp_regs,
+                               fs->bary_coord_inloc + 3, INTERP_ONE);
+   }
+
+   if (CHIP >= A8XX && fs && fs->per_vertex_inputs) {
+      /* Fill the unused components of each varying with (0, ..., 0, 1). */
+      for (int i = -1;
+           (i = ir3_next_varying(fs, i)) < static_cast<int>(fs->inputs_count);) {
+         unsigned comps = util_bitcount(fs->inputs[i].compmask);
+         if (comps > 3)
+            continue;
+
+         for (unsigned c = comps; c < 4; c++) {
+            tu6_set_vpc_varying_mode(interp_modes, ps_repl_modes,
+                                     &interp_regs, fs->inputs[i].inloc + c,
+                                     c == 3 ? INTERP_ONE : INTERP_ZERO);
+         }
       }
    }
 
@@ -838,6 +873,16 @@ tu6_emit_vpc(struct tu_cs *cs,
                                 linkage.var[i].regid +
                                 util_last_bit(linkage.var[i].compmask));
       }
+   }
+
+   /* Reserve the varying locations that the hardware fills in for the FS
+    * barycentric coordinate, and keep the per-vertex inputs 4-aligned.
+    */
+   if (CHIP >= A8XX && fs) {
+      if (fs->bary_coord)
+         linkage.max_loc = MAX2(linkage.max_loc, fs->bary_coord_inloc + 4);
+      else if (fs->per_vertex_inputs)
+         linkage.max_loc = align(linkage.max_loc, 4);
    }
 
    if (last_shader->stream_output.num_outputs)
@@ -1001,7 +1046,7 @@ tu6_emit_vpc(struct tu_cs *cs,
    const uint32_t sp_out_count = DIV_ROUND_UP(out_count, 2);
    const uint32_t sp_vpc_dst_count = DIV_ROUND_UP(out_count, 4);
 
-   tu_crb crb = cs->crb(sp_out_count + sp_vpc_dst_count + 12);
+   tu_crb crb = cs->crb(sp_out_count + sp_vpc_dst_count + 13);
    uint32_t *regs;
 
    switch (last_shader->type) {
@@ -1268,9 +1313,29 @@ tu6_emit_vpc(struct tu_cs *cs,
          num_nonpos_var += 4;
 
       crb.add(VPC_PS_CNTL(CHIP, .numnonposvar = num_nonpos_var, .primidloc = primid_loc,
-                          .varying = fs && fs->total_in, .viewidloc = viewid_loc));
+                          .varying = fs && fs->total_in,
+                          .barycoord = CHIP >= A8XX && fs->bary_coord,
+                          .viewidloc = viewid_loc));
    } else {
       crb.add(VPC_PS_CNTL(CHIP, .primidloc = 0xff, .viewidloc = 0xff));
+   }
+
+   if (CHIP >= A8XX && fs && (fs->per_vertex_inputs || fs->bary_coord)) {
+      uint32_t per_vertex_mask = 0;
+
+      for (int i = -1;
+           (i = ir3_next_varying(fs, i)) < static_cast<int>(fs->inputs_count);) {
+         if (fs->inputs[i].per_vertex && fs->inputs[i].inloc < 32) {
+            per_vertex_mask |=
+               BITFIELD_MASK(util_bitcount(fs->inputs[i].compmask))
+               << fs->inputs[i].inloc;
+         }
+      }
+
+      if (!per_vertex_mask && fs->bary_coord)
+         per_vertex_mask = 0x7;
+
+      crb.add(VPC_VARYING_PER_VERTEX_MASK(CHIP, .dword = per_vertex_mask));
    }
 }
 TU_GENX(tu6_emit_vpc);
@@ -3463,6 +3528,12 @@ tu6_emit_viewport(struct tu_cs *cs,
     */
    bool zero_one_depth_clamp = CHIP >= A7XX && !rs->depth_clamp_enable;
 
+   /* With VK_EXT_depth_range_unrestricted, depth is not clamped to [0,1]
+    * when depth clamp is disabled.
+    */
+   bool depth_range_unrestricted =
+      cs->device->vk.enabled_extensions.EXT_depth_range_unrestricted;
+
    for (uint32_t i = 0; i < vp->viewport_count; i++) {
       const VkViewport *viewport = &vp->viewports[i];
       float zmin, zmax;
@@ -3470,7 +3541,11 @@ tu6_emit_viewport(struct tu_cs *cs,
       if (vp->depth_clamp_mode == VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
          zmin = vp->depth_clamp_range.minDepthClamp;
          zmax = vp->depth_clamp_range.maxDepthClamp;
-      } else if (zero_one_depth_clamp) {
+      } else if (zero_one_depth_clamp && depth_range_unrestricted &&
+                 CHIP >= A8XX) {
+         zmin = -FLT_MAX;
+         zmax = FLT_MAX;
+      } else if (zero_one_depth_clamp && !depth_range_unrestricted) {
          zmin = 0.0f;
          zmax = 1.0f;
       } else {
@@ -4598,12 +4673,41 @@ static const enum mesa_vk_dynamic_graphics_state tu_prim_mode_sysmem_state[] = {
    MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE,
 };
 
+static bool
+tu_pipeline_has_static_feedback(const struct tu_pipeline *pipeline, VkPipelineCreateFlags2KHR pipeline_flags)
+{
+   if (TU_DEBUG(RAST_ORDER))
+      return true;
+
+   /* VK_EXT_rasterization_order_attachment_access. */
+   if (pipeline->output.raster_order_attachment_access)
+      return true;
+   if (pipeline->ds.raster_order_attachment_access)
+      return true;
+
+   /* VK_EXT_attachment_feedback_loop_layout. */
+   if (vk_pipeline_flags_feedback_loops(pipeline_flags) != 0)
+      return true;
+
+   return false;
+}
+
+static bool
+tu_fs_reads_dynamic_feedback_input(struct tu_cmd_buffer *cmd, const struct tu_shader *fs)
+{
+   u_foreach_bit (idx, fs->fs.dynamic_input_attachments_used) {
+      if (tu_dynamic_input_attachment_feedback_aspects(cmd, fs, idx))
+         return true;
+   }
+   return false;
+}
+
 template <chip CHIP>
 static unsigned
 tu6_prim_mode_sysmem_size(struct tu_device *dev,
-                          struct tu_shader *fs,
                           bool raster_order_attachment_access,
                           VkImageAspectFlags feedback_loops,
+                          bool dynamic_input_feedback,
                           bool *sysmem_single_prim_mode)
 {
    return 2;
@@ -4612,9 +4716,9 @@ tu6_prim_mode_sysmem_size(struct tu_device *dev,
 template <chip CHIP>
 static void
 tu6_emit_prim_mode_sysmem(struct tu_cs *cs,
-                          struct tu_shader *fs,
                           bool raster_order_attachment_access,
                           VkImageAspectFlags feedback_loops,
+                          bool dynamic_input_feedback,
                           bool *sysmem_single_prim_mode)
 {
    /* VK_EXT_rasterization_order_attachment_access:
@@ -4635,7 +4739,7 @@ tu6_emit_prim_mode_sysmem(struct tu_cs *cs,
     */
    enum a6xx_single_prim_mode sysmem_prim_mode =
       (raster_order_attachment_access || feedback_loops ||
-       fs->fs.dynamic_input_attachments_used) ?
+       dynamic_input_feedback) ?
       FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH;
 
    if (sysmem_prim_mode == FLUSH_PER_OVERLAP_AND_OVERWRITE)
@@ -4930,13 +5034,19 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
           VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT);
    }
    if (!builder->device->physical_device->info->props.has_coherent_ubwc_flag_caches) {
+      const bool fs_uses_dynamic_inputs = pipeline->shaders[MESA_SHADER_FRAGMENT] &&
+                                          pipeline->shaders[MESA_SHADER_FRAGMENT]->fs.dynamic_input_attachments_used;
+      const bool static_feedback = tu_pipeline_has_static_feedback(pipeline, builder->graphics_state.pipeline_flags);
+
+      pipeline->prim_order.sysmem_single_prim_mode = static_feedback;
+
       DRAW_STATE_COND(prim_mode_sysmem,
                       TU_DYNAMIC_STATE_PRIM_MODE_SYSMEM,
-                      has_raster_order_state,
-                      pipeline->shaders[MESA_SHADER_FRAGMENT],
+                      has_raster_order_state && !fs_uses_dynamic_inputs,
                       pipeline->output.raster_order_attachment_access ||
                       pipeline->ds.raster_order_attachment_access,
                       vk_pipeline_flags_feedback_loops(builder->graphics_state.pipeline_flags),
+                      false,
                       &pipeline->prim_order.sysmem_single_prim_mode);
    }
 
@@ -5205,11 +5315,12 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
                       TU_DYNAMIC_STATE_PRIM_MODE_SYSMEM,
                       cmd->state.dirty & (TU_CMD_DIRTY_RAST_ORDER |
                                           TU_CMD_DIRTY_FEEDBACK_LOOPS |
-                                          TU_CMD_DIRTY_FS),
-                      cmd->state.shaders[MESA_SHADER_FRAGMENT],
+                                          TU_CMD_DIRTY_FS |
+                                          TU_CMD_DIRTY_DYNAMIC_FEEDBACK),
                       cmd->state.raster_order_attachment_access,
                       cmd->vk.dynamic_graphics_state.feedback_loops |
                       cmd->state.pipeline_feedback_loops,
+                      tu_fs_reads_dynamic_feedback_input(cmd, cmd->state.shaders[MESA_SHADER_FRAGMENT]),
                       &cmd->state.rp.sysmem_single_prim_mode);
    }
 #undef DRAW_STATE

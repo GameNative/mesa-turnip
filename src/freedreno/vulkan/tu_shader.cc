@@ -2388,6 +2388,14 @@ tu6_emit_xs(struct tu_crb &crb,
       crb.add(A6XX_SP_PS_PVT_MEM_STACK_OFFSET(.offset = pvtmem->per_sp_size));
       if (CHIP >= A7XX)
          crb.add(SP_PS_VGS_CNTL(A7XX, 0));
+      if (CHIP >= A8XX) {
+         crb.add(SP_PS_HYSTERESIS(CHIP,
+            .dword = 0x100 |
+                     COND(xs->per_vertex_inputs,
+                          A8XX_SP_PS_HYSTERESIS_PER_VERTEX) |
+                     COND(xs->per_vertex_inputs || xs->bary_coord,
+                          A8XX_SP_PS_HYSTERESIS_BARYCOORD)));
+      }
 
       break;
 
@@ -2898,6 +2906,13 @@ tu6_emit_fs_inputs(struct tu_cs *cs, const struct ir3_shader_variant *fs)
       unsigned loc = fs->inputs[i].inloc;
       for (int j = 0; j < util_last_bit(fs->inputs[i].compmask); j++) {
          uint8_t comploc = loc + j;
+         varmask[comploc / 32] |= 1 << (comploc % 32);
+      }
+   }
+
+   if (CHIP >= A8XX && fs->bary_coord) {
+      for (unsigned j = 0; j < 3; j++) {
+         unsigned comploc = fs->bary_coord_inloc + j;
          varmask[comploc / 32] |= 1 << (comploc % 32);
       }
    }
@@ -3613,6 +3628,8 @@ tu_lower_nir(struct tu_device *dev,
              const struct ir3_shader_key *ir3_key,
              struct tu_shader_info *info)
 {
+   NIR_PASS(_, nir, tu_nir_lower_cooperative_matrix);
+
    const nir_opt_access_options access_options = {
       .is_vulkan = true,
    };

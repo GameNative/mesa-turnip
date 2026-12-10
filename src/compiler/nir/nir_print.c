@@ -3128,6 +3128,8 @@ print_shader_info(const struct shader_info *info, FILE *fp)
       print_nz_bool(fp, "pixel_interlock_unordered", info->fs.pixel_interlock_unordered);
       print_nz_bool(fp, "sample_interlock_ordered", info->fs.sample_interlock_ordered);
       print_nz_bool(fp, "sample_interlock_unordered", info->fs.sample_interlock_unordered);
+      print_nz_bool(fp, "shading_rate_interlock_ordered", info->fs.shading_rate_interlock_ordered);
+      print_nz_bool(fp, "shading_rate_interlock_unordered", info->fs.shading_rate_interlock_unordered);
       print_nz_bool(fp, "untyped_color_outputs", info->fs.untyped_color_outputs);
 
       print_nz_unsigned(fp, "depth_layout", info->fs.depth_layout);

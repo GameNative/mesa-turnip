@@ -66,6 +66,7 @@
 #include "vk_pipeline_cache.h"
 #include "vk_queue.h"
 #include "vk_sync.h"
+#include "vk_sync_binary.h"
 #include "vk_sync_timeline.h"
 #include "wsi_common.h"
 
@@ -175,6 +176,7 @@ enum tu_predicate_bit {
    TU_PREDICATE_NON_SUBSAMPLED_NO_FAST_STORE = 9,
    TU_PREDICATE_MESH_TASK = 10,
    TU_PREDICATE_MESH = 11,
+   TU_PREDICATE_DGC_SEQUENCE = 12,
 };
 
 /* Onchip timestamp register layout. */

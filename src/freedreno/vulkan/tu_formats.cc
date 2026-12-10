@@ -123,6 +123,64 @@ tu_format_linear_filtering_supported(struct tu_physical_device *physical_device,
    return !vk_format_is_int(vk_format);
 }
 
+/* Formats the vkCmdCopyMemoryToImageIndirectKHR shaders can decode. */
+static bool
+tu_format_supports_copy_memory_to_image_indirect(VkFormat vk_format)
+{
+   switch (vk_format) {
+   case VK_FORMAT_R8_UNORM:
+   case VK_FORMAT_R8_SNORM:
+   case VK_FORMAT_R8_UINT:
+   case VK_FORMAT_R8_SINT:
+   case VK_FORMAT_R8_SRGB:
+   case VK_FORMAT_R8G8_UNORM:
+   case VK_FORMAT_R8G8_SNORM:
+   case VK_FORMAT_R8G8_UINT:
+   case VK_FORMAT_R8G8_SINT:
+   case VK_FORMAT_R8G8_SRGB:
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SNORM:
+   case VK_FORMAT_R8G8B8A8_UINT:
+   case VK_FORMAT_R8G8B8A8_SINT:
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+   case VK_FORMAT_R16_UNORM:
+   case VK_FORMAT_R16_SNORM:
+   case VK_FORMAT_R16_UINT:
+   case VK_FORMAT_R16_SINT:
+   case VK_FORMAT_R16_SFLOAT:
+   case VK_FORMAT_R16G16_UNORM:
+   case VK_FORMAT_R16G16_SNORM:
+   case VK_FORMAT_R16G16_UINT:
+   case VK_FORMAT_R16G16_SINT:
+   case VK_FORMAT_R16G16_SFLOAT:
+   case VK_FORMAT_R16G16B16A16_UNORM:
+   case VK_FORMAT_R16G16B16A16_SNORM:
+   case VK_FORMAT_R16G16B16A16_UINT:
+   case VK_FORMAT_R16G16B16A16_SINT:
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+   case VK_FORMAT_R32_UINT:
+   case VK_FORMAT_R32_SINT:
+   case VK_FORMAT_R32_SFLOAT:
+   case VK_FORMAT_R32G32_UINT:
+   case VK_FORMAT_R32G32_SINT:
+   case VK_FORMAT_R32G32_SFLOAT:
+   case VK_FORMAT_R32G32B32A32_UINT:
+   case VK_FORMAT_R32G32B32A32_SINT:
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+   case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+   case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+   case VK_FORMAT_D16_UNORM:
+   case VK_FORMAT_X8_D24_UNORM_PACK32:
+   case VK_FORMAT_D32_SFLOAT:
+   case VK_FORMAT_D24_UNORM_S8_UINT:
+   case VK_FORMAT_D32_SFLOAT_S8_UINT:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static void
 tu_physical_device_get_format_properties(
    struct tu_physical_device *physical_device,
@@ -222,6 +280,16 @@ tu_physical_device_get_format_properties(
           desc->swizzle[1] == PIPE_SWIZZLE_Y) {
          optimal |= VK_FORMAT_FEATURE_2_FRAGMENT_DENSITY_MAP_BIT_EXT;
       }
+   }
+
+   /* R32G32B32_SFLOAT images are linear and copied and cleared row by row
+    * as bytes, which makes them usable as sampled images.
+    */
+   if (supported_tex && vk_format == VK_FORMAT_R32G32B32_SFLOAT) {
+      optimal |= VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+                 VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+                 VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+                 VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
    }
 
    if (supported_color) {
@@ -336,6 +404,19 @@ tu_physical_device_get_format_properties(
    if (tu6_pipe2depth(vk_format) != DEPTH6_NONE)
       optimal |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
 
+   if ((optimal & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT) && vk_format_has_depth(vk_format)) {
+      VkFormatFeatureFlags2 bits = VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT_KHR |
+                                   VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_TRANSFER_QUEUE_BIT_KHR;
+      linear |= bits;
+      optimal |= bits;
+   }
+   if ((optimal & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT) && vk_format_has_stencil(vk_format)) {
+      VkFormatFeatureFlags2 bits = VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_COMPUTE_QUEUE_BIT_KHR |
+                                   VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_TRANSFER_QUEUE_BIT_KHR;
+      linear |= bits;
+      optimal |= bits;
+   }
+
    if (!tiling_possible(vk_format) &&
        /* We don't actually support tiling for this format, but we need to
         * fake it as it's required by VK_KHR_sampler_ycbcr_conversion.
@@ -343,6 +424,11 @@ tu_physical_device_get_format_properties(
        vk_format != VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM) {
       optimal = 0;
    }
+
+   if (physical_device->info->chip >= 8 &&
+       (optimal & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT) &&
+       tu_format_supports_copy_memory_to_image_indirect(vk_format))
+      optimal |= VK_FORMAT_FEATURE_2_COPY_IMAGE_INDIRECT_DST_BIT_KHR;
 
    /* Disable buffer texturing of subsampled (422) and planar YUV textures,
     * as well as for depth/stencil formats. The subsampling requirement comes
@@ -372,8 +458,13 @@ tu_physical_device_get_format_properties(
    if (vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT)
       linear = 0;
 
-   if (vk_format == VK_FORMAT_R8_UINT)
+   /* GRAS_QUALITY_BUFFER_INFO takes the attachment's tile mode, so linear
+    * shading rate attachments work too.
+    */
+   if (vk_format == VK_FORMAT_R8_UINT) {
       optimal |= VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+      linear |= VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+   }
 
    if (vk_acceleration_struct_vtx_format_supported(vk_format))
       buffer |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
@@ -605,11 +696,20 @@ tu_get_image_format_properties(
       if (info->type != VK_IMAGE_TYPE_2D ||
           info->tiling != VK_IMAGE_TILING_OPTIMAL ||
           !tiling_possible(info->format) ||
+          info->format == VK_FORMAT_R32G32B32_SFLOAT ||
           (info->usage & VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT))
          return tu_image_unsupported_format(pImageFormatProperties);
    }
 
-   if (info->type != VK_IMAGE_TYPE_2D &&
+   /* a8xx can also have 3D depth/stencil images that are only copied and
+    * rendered to.
+    */
+   const bool ds_3d_allowed =
+      physical_device->info->chip >= A8XX && info->type == VK_IMAGE_TYPE_3D &&
+      !(info->usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
+   if (info->type != VK_IMAGE_TYPE_2D && !ds_3d_allowed &&
        vk_format_is_depth_or_stencil(info->format))
       return tu_image_unsupported_format(pImageFormatProperties);
 

@@ -172,6 +172,38 @@ create_frag_input(struct ir3_context *ctx, struct ir3_instruction *coord,
    return instr;
 }
 
+/* The barycentric coordinate is interpolated with bary.f from 3 varying
+ * components that the hardware fills in. Their location is only known once
+ * all the other inputs are, so they start at this placeholder inloc, which
+ * fixup_bary_coord_inlocs() replaces.
+ */
+#define IR3_BARY_COORD_INLOC 256
+
+static void
+create_frag_bary_coord(struct ir3_context *ctx, struct ir3_instruction *ij,
+                       struct ir3_instruction **dst)
+{
+   struct ir3_instruction_rpt instr =
+      create_frag_input(ctx, ij, IR3_BARY_COORD_INLOC, 3);
+
+   ctx->so->bary_coord = true;
+   cp_instrs(dst, instr.rpts, 3);
+}
+
+/* ldlv of n components at inloc, used for per-vertex inputs. */
+static struct ir3_instruction *
+create_ldlv(struct ir3_context *ctx, unsigned inloc, unsigned n)
+{
+   struct ir3_builder *build = &ctx->build;
+   struct ir3_instruction *ldlv =
+      ir3_LDLV(build, create_immed(build, inloc), 0, create_immed(build, n), 0);
+
+   ldlv->cat6.type = TYPE_U32;
+   ldlv->cat6.iim_val = n;
+   ldlv->dsts[0]->wrmask = BITFIELD_MASK(n);
+   return ldlv;
+}
+
 static struct ir3_instruction *
 create_driver_param(struct ir3_context *ctx, uint32_t dp)
 {
@@ -2228,9 +2260,8 @@ get_barycentric(struct ir3_context *ctx, enum ir3_bary bary)
    return ctx->ij[bary];
 }
 
-static void
-emit_intrinsic_barycentric(struct ir3_context *ctx, nir_intrinsic_instr *intr,
-                           struct ir3_instruction **dst)
+static struct ir3_instruction *
+get_intrinsic_barycentric(struct ir3_context *ctx, nir_intrinsic_instr *intr)
 {
    gl_system_value sysval = ir3_nir_intrinsic_barycentric_sysval(intr);
 
@@ -2255,7 +2286,14 @@ emit_intrinsic_barycentric(struct ir3_context *ctx, nir_intrinsic_instr *intr,
 
    enum ir3_bary bary = sysval - SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL;
 
-   struct ir3_instruction *ij = get_barycentric(ctx, bary);
+   return get_barycentric(ctx, bary);
+}
+
+static void
+emit_intrinsic_barycentric(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+                           struct ir3_instruction **dst)
+{
+   struct ir3_instruction *ij = get_intrinsic_barycentric(ctx, intr);
    ir3_split_dest(&ctx->build, dst, ij, 0, 2);
 }
 
@@ -2624,6 +2662,9 @@ emit_ray_intersection(struct ir3_context *ctx, nir_intrinsic_instr *intr,
 }
 
 static void setup_input(struct ir3_context *ctx, nir_intrinsic_instr *intr);
+static void setup_per_vertex_input(struct ir3_context *ctx,
+                                   nir_intrinsic_instr *intr,
+                                   struct ir3_instruction **dst);
 static void setup_output(struct ir3_context *ctx, nir_intrinsic_instr *intr);
 
 static struct ir3_instruction *
@@ -2950,10 +2991,35 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_barycentric_pixel:
       emit_intrinsic_barycentric(ctx, intr, dst);
       break;
+   case nir_intrinsic_load_barycentric_coord_centroid:
+   case nir_intrinsic_load_barycentric_coord_sample:
+   case nir_intrinsic_load_barycentric_coord_pixel:
+      create_frag_bary_coord(ctx, get_intrinsic_barycentric(ctx, intr), dst);
+      break;
+   case nir_intrinsic_load_barycentric_coord_ir3:
+      create_frag_bary_coord(
+         ctx, ir3_create_collect(b, ir3_get_src(ctx, &intr->src[0]), 2), dst);
+      break;
+   case nir_intrinsic_select_barycentric_at_center_ir3: {
+      struct ir3_instruction *cond = ir3_get_src(ctx, &intr->src[0])[0];
+      if (is_half(cond))
+         cond = ir3_COV(b, cond, TYPE_U16, TYPE_U32);
+      struct ir3_instruction *const *ij_a = ir3_get_src(ctx, &intr->src[1]);
+      struct ir3_instruction *const *ij_b = ir3_get_src(ctx, &intr->src[2]);
+      for (unsigned i = 0; i < 2; i++)
+         dst[i] = ir3_SEL_B32(b, ij_a[i], 0, cond, 0, ij_b[i], 0);
+      break;
+   }
    case nir_intrinsic_load_interpolated_input:
    case nir_intrinsic_load_per_primitive_input:
    case nir_intrinsic_load_input:
       setup_input(ctx, intr);
+      break;
+   case nir_intrinsic_load_input_vertex:
+   case nir_intrinsic_load_per_vertex_input:
+      compile_assert(ctx, ctx->so->type == MESA_SHADER_FRAGMENT &&
+                             ctx->compiler->gen >= 8);
+      setup_per_vertex_input(ctx, intr, dst);
       break;
    /* All SSBO intrinsics should have been lowered by 'lower_io_offsets'
     * pass and replaced by an ir3-specifc version that adds the
@@ -3015,6 +3081,13 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
       emit_intrinsic_barrier(ctx, intr);
       /* note that blk ptr no longer valid, make that obvious: */
       b = NULL;
+      break;
+   case nir_intrinsic_begin_invocation_interlock:
+   case nir_intrinsic_end_invocation_interlock:
+      /* Fragment shader interlock is only exposed on a8xx, where nothing is
+       * emitted for the critical section.
+       */
+      compile_assert(ctx, ctx->compiler->gen >= 8);
       break;
    case nir_intrinsic_store_output:
    case nir_intrinsic_store_per_view_output:
@@ -5379,6 +5452,138 @@ mesh_input_loc(const struct ir3_shader_variant *so, unsigned i)
    }
 }
 
+/* Per-vertex input (VK_KHR_fragment_shader_barycentric) on a8xx+: each
+ * component is fetched with ldlv, vertex 0 with an ldlv of 1 component and
+ * vertices 1 and 2 as components 1 and 2 of an ldlv of 3 components at the
+ * same inloc.
+ */
+static void
+setup_per_vertex_input(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+                       struct ir3_instruction **dst)
+{
+   struct ir3_shader_variant *so = ctx->so;
+
+   compile_assert(ctx, nir_src_is_const(intr->src[0]));
+   compile_assert(ctx, nir_src_is_const(intr->src[1]));
+
+   unsigned vertex = MIN2(nir_src_as_uint(intr->src[0]), 2);
+   unsigned frac = nir_intrinsic_component(intr);
+   unsigned offset = nir_src_as_uint(intr->src[1]);
+   unsigned ncomp = nir_intrinsic_dest_components(intr);
+   unsigned n = nir_intrinsic_base(intr) + offset;
+   unsigned slot = nir_intrinsic_io_semantics(intr).location + offset;
+   unsigned compmask = BITFIELD_MASK(ncomp + frac);
+
+   so->total_in += util_bitcount(compmask & ~so->inputs[n].compmask);
+
+   so->inputs[n].slot = slot;
+   so->inputs[n].compmask |= compmask;
+   so->inputs_count = MAX2(so->inputs_count, n + 1);
+   compile_assert(ctx, so->inputs_count < ARRAY_SIZE(so->inputs));
+   so->inputs[n].flat = true;
+   so->inputs[n].bary = true;
+   so->inputs[n].per_vertex = true;
+   so->inputs[n].inloc = 4 * n;
+   so->varying_in = MAX2(so->varying_in, 4 * n + 4);
+   so->per_vertex_inputs = true;
+
+   if (slot == VARYING_SLOT_PRIMITIVE_ID)
+      so->reads_primid = true;
+
+   for (unsigned i = 0; i < ncomp; i++) {
+      unsigned inloc = 4 * n + frac + i;
+
+      if (vertex == 0) {
+         dst[i] = create_ldlv(ctx, inloc, 1);
+      } else {
+         struct ir3_instruction *ldlv = create_ldlv(ctx, inloc, 3);
+         ir3_split_dest(&ctx->build, &dst[i], ldlv, vertex, 1);
+      }
+
+      /* mediump inputs were lowered to 16 bits, the varyings are 32 bits. */
+      if (intr->def.bit_size == 16)
+         dst[i] = ir3_COV(&ctx->build, dst[i], TYPE_F32, TYPE_F16);
+   }
+}
+
+/* On a6xx+ the varying inlocs are not packed, every input owns the 4
+ * components at 4 * n. Move the per-vertex inputs in front of the others, so
+ * that they fit the 32 bits of VPC_VARYING_PER_VERTEX_MASK.
+ */
+static void
+fixup_per_vertex_input_inlocs(struct ir3_context *ctx)
+{
+   struct ir3_shader_variant *so = ctx->so;
+   uint8_t old_inloc[ARRAY_SIZE(so->inputs)];
+   unsigned inloc = 0;
+
+   for (unsigned pass = 0; pass < 2; pass++) {
+      for (unsigned i = 0; i < so->inputs_count; i++) {
+         if (!so->inputs[i].bary || so->inputs[i].per_vertex != (pass == 0))
+            continue;
+
+         old_inloc[i] = so->inputs[i].inloc;
+         so->inputs[i].inloc = inloc;
+         inloc += 4;
+      }
+   }
+
+   so->varying_in = inloc;
+
+   foreach_block (block, &ctx->ir->block_list) {
+      foreach_instr (instr, &block->instr_list) {
+         bool prefetch = instr->opc == OPC_META_TEX_PREFETCH;
+         if (!is_input(instr) && !prefetch)
+            continue;
+
+         unsigned loc = prefetch ? instr->prefetch.input_offset
+                                 : instr->srcs[0]->iim_val;
+         if (loc >= IR3_BARY_COORD_INLOC)
+            continue;
+
+         for (unsigned i = 0; i < so->inputs_count; i++) {
+            if (so->inputs[i].bary && old_inloc[i] == (loc & ~3u)) {
+               loc = so->inputs[i].inloc + (loc & 3);
+               break;
+            }
+         }
+
+         if (prefetch) {
+            instr->prefetch.input_offset = loc;
+         } else {
+            instr->srcs[0]->iim_val = loc;
+            if (instr->opc == OPC_FLAT_B)
+               instr->srcs[1]->iim_val = loc;
+         }
+      }
+   }
+}
+
+/* Put the barycentric coordinate after all the other inputs, 4-aligned. */
+static void
+fixup_bary_coord_inlocs(struct ir3_context *ctx)
+{
+   struct ir3_shader_variant *so = ctx->so;
+   unsigned base = 0;
+
+   for (unsigned i = 0; i < so->inputs_count; i++) {
+      if (so->inputs[i].bary && so->inputs[i].compmask)
+         base = MAX2(base, so->inputs[i].inloc + 4);
+   }
+
+   compile_assert(ctx, base + 4 <= IR3_BARY_COORD_INLOC);
+   so->bary_coord_inloc = base;
+
+   foreach_block (block, &ctx->ir->block_list) {
+      foreach_instr (instr, &block->instr_list) {
+         if (is_input(instr) &&
+             instr->srcs[0]->iim_val >= IR3_BARY_COORD_INLOC) {
+            instr->srcs[0]->iim_val += base - IR3_BARY_COORD_INLOC;
+         }
+      }
+   }
+}
+
 /* Initially we assign non-packed inloc's for varyings, as we don't really
  * know up-front which components will be unused.  After all the compilation
  * stages we scan the shader to see which components are actually used, and
@@ -6486,6 +6691,13 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
    if (so->type == MESA_SHADER_FRAGMENT &&
        (ctx->compiler->gen < 6 || so->key.mesh_inlocs))
       pack_inlocs(ctx);
+
+   if (so->type == MESA_SHADER_FRAGMENT && ctx->compiler->gen >= 6) {
+      if (so->per_vertex_inputs)
+         fixup_per_vertex_input_inlocs(ctx);
+      if (so->bary_coord)
+         fixup_bary_coord_inlocs(ctx);
+   }
 
    /*
     * Fixup inputs/outputs to point to the actual registers assigned:

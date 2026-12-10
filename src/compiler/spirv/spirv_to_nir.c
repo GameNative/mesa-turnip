@@ -91,6 +91,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .FragmentMaskAMD = true,
    .FragmentShaderPixelInterlockEXT = true,
    .FragmentShaderSampleInterlockEXT = true,
+   .FragmentShaderShadingRateInterlockEXT = true,
    .FragmentShadingRateKHR = true,
    .GenericPointer = true,
    .Geometry = true,
@@ -5471,6 +5472,16 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
    case SpvExecutionModeSampleInterlockUnorderedEXT:
       vtn_assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
       b->shader->info.fs.sample_interlock_unordered = true;
+      break;
+
+   case SpvExecutionModeShadingRateInterlockOrderedEXT:
+      vtn_assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
+      b->shader->info.fs.shading_rate_interlock_ordered = true;
+      break;
+
+   case SpvExecutionModeShadingRateInterlockUnorderedEXT:
+      vtn_assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
+      b->shader->info.fs.shading_rate_interlock_unordered = true;
       break;
 
    case SpvExecutionModeSignedZeroInfNanPreserve: {

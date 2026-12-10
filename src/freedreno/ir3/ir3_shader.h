@@ -880,6 +880,7 @@ struct ir3_shader_variant {
       bool half       : 1;
       bool flat       : 1;
       bool per_prim   : 1;
+      bool per_vertex : 1; /* read per vertex with ldlv (a8xx+) */
       /* inputs[] array is sized for 32 FS input varyings plus sysvals.  Vulkan
        * says that the built-ins (face, coord, etc.) count against the input
        * components limit, so we shouldn't need to have space for them, but GL
@@ -898,6 +899,17 @@ struct ir3_shader_variant {
    /* First location and count of per-primitive inputs. In units of components. */
    unsigned per_prim_start;
    unsigned per_prim_count;
+
+   /* VK_KHR_fragment_shader_barycentric (a8xx+), fragment shaders only. */
+
+   /* The shader reads the barycentric coordinate, which the hardware writes
+    * into the 3 varying components starting at bary_coord_inloc.
+    */
+   bool bary_coord;
+   uint8_t bary_coord_inloc;
+
+   /* The shader reads per-vertex inputs with ldlv. */
+   bool per_vertex_inputs;
 
    /* sum of input components (scalar).  For frag shaders, it only counts
     * the varying inputs:

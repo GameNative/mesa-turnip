@@ -248,6 +248,9 @@ bool
 tu_nir_lower_multiview_sw_vs(nir_shader *nir);
 
 bool
+tu_nir_lower_cooperative_matrix(nir_shader *nir);
+
+bool
 tu_nir_lower_multiview_sw_fs(nir_shader *nir);
 
 bool

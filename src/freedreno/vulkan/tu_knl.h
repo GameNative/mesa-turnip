@@ -66,6 +66,8 @@ struct tu_bo {
    bool never_unmap : 1;
    bool cached_non_coherent : 1;
    bool lazy : 1;
+   /* Imported application memory: the CPU mapping belongs to the app. */
+   bool host_ptr : 1;
 
    bool dump;
 
@@ -157,6 +159,11 @@ struct tu_knl {
                               uint64_t size, uint64_t align,
                               enum tu_bo_alloc_flags flags, int prime_fd);
    int (*bo_export_dmabuf)(struct tu_device *dev, struct tu_bo *bo);
+   /* Optional. Imports page-aligned application memory for
+    * VK_EXT_external_memory_host.
+    */
+   VkResult (*bo_init_host_ptr)(struct tu_device *dev, struct tu_bo **out_bo,
+                                uint64_t size, void *host_ptr);
    VkResult (*bo_alloc_lazy)(struct tu_device *dev, struct tu_bo *bo);
    VkResult (*bo_map)(struct tu_device *dev, struct tu_bo *bo, void *placed_addr);
    void (*bo_allow_dump)(struct tu_device *dev, struct tu_bo *bo);
@@ -246,6 +253,12 @@ tu_bo_init_dmabuf(struct tu_device *dev,
 
 int
 tu_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo);
+
+VkResult
+tu_bo_init_host_ptr(struct tu_device *dev,
+                    struct tu_bo **bo,
+                    uint64_t size,
+                    void *host_ptr);
 
 void
 tu_bo_finish(struct tu_device *dev, struct tu_bo *bo);

@@ -1293,6 +1293,11 @@ intrinsic("alpha_to_coverage", src_comp=[1], dest_comp=1, indices=[],
 intrinsic("load_persp_center_rhw_ir3", dest_comp=1,
           flags=[CAN_ELIMINATE, CAN_REORDER])
 
+# src[] = { at_center, ij_a, ij_b }. Per-component sel.b32: at_center ? ij_a : ij_b.
+# Kept as an intrinsic so NIR does not fold it.
+intrinsic("select_barycentric_at_center_ir3", src_comp=[1, 2, 2], dest_comp=2,
+          bit_sizes=[32], flags=[CAN_ELIMINATE])
+
 # Load texture scaling values:
 #
 # Takes a sampler # and returns 1/size values for multiplying to normalize
@@ -1728,6 +1733,10 @@ barrier("preamble_end_ir3")
 # IR3-specific intrinsic to choose any invocation. This is implemented the same
 # as elect, except that it doesn't require helper invocations. Used by preambles.
 intrinsic("elect_any_ir3", dest_comp=1, flags=[CAN_ELIMINATE])
+
+# IR3-specific barycentric coordinate (gl_BaryCoordEXT) for the given ij,
+# src[] = { ij }.
+barycentric("coord_ir3", 3, [2])
 
 # IR3-specific intrinsic for stc. Should be used in the shader preamble.
 store("const_ir3", [], indices=[BASE])
