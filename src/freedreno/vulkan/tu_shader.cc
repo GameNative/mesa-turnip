@@ -4079,10 +4079,13 @@ tu_link_shaders(struct tu_device *dev,
       }
    }
 
-#if 0
-   nir_opt_varyings_bulk(link_shaders, link_shaders_count, true, UINT32_MAX,
-                         UINT32_MAX, link_opts, dev->compiler, NULL);
-#endif
+   /* Cross-stage varying optimization is not yet handled for mesh shader
+    * outputs, so only skip it when a mesh shader is present.
+    */
+   if (!shaders[MESA_SHADER_MESH]) {
+      nir_opt_varyings_bulk(link_shaders, link_shaders_count, true, UINT32_MAX,
+                            UINT32_MAX, link_opts, dev->compiler, NULL);
+   }
 
    /* We have to make sure nir_recompute_io_bases is called at least once so
     * that num_inputs/num_outputs is correctly set for all shaders.
