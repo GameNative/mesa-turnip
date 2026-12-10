@@ -370,6 +370,12 @@ struct tu_device
    struct tu_suballocator kgsl_profiling_suballoc;
    mtx_t kgsl_profiling_mutex;
 
+   /* KGSL: placeholder BO bound over a sparse range before it is unbound,
+    * created on the first unbind.
+    */
+   struct tu_bo *sparse_unbind_bo;
+   mtx_t sparse_unbind_bo_mutex;
+
    /* VkEvent BO suballocator.  Synchronized by event_mutex.
     */
    struct tu_suballocator event_suballoc;

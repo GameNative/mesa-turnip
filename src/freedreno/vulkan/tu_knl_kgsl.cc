@@ -2060,6 +2060,7 @@ struct tu_kgsl_queue_submit {
    struct util_dynarray bind_cmds;
    struct tu_sparse_vma *cur_vma;
    unsigned cur_vma_range_start;
+   VkResult bind_result;
 };
 
 static void *
@@ -2103,6 +2104,27 @@ kgsl_submit_add_entries(struct tu_device *device, void *_submit,
    }
 }
 
+#define TU_KGSL_SPARSE_UNBIND_BO_SIZE (1024 * 1024)
+
+static struct tu_bo *
+kgsl_get_sparse_unbind_bo(struct tu_device *device)
+{
+   mtx_lock(&device->sparse_unbind_bo_mutex);
+   if (!device->sparse_unbind_bo) {
+      struct tu_bo *bo;
+      VkResult result =
+         kgsl_bo_init(device, NULL, &bo, TU_KGSL_SPARSE_UNBIND_BO_SIZE, 0, 0,
+                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                      TU_BO_ALLOC_INTERNAL_RESOURCE, NULL,
+                      "sparse unbind temporary");
+      if (result == VK_SUCCESS)
+         device->sparse_unbind_bo = bo;
+   }
+   mtx_unlock(&device->sparse_unbind_bo_mutex);
+
+   return device->sparse_unbind_bo;
+}
+
 static void
 kgsl_submit_add_bind(struct tu_device *device,
                      void *_submit,
@@ -2136,6 +2158,33 @@ kgsl_submit_add_bind(struct tu_device *device,
 
       submit->cur_vma = vma;
       submit->cur_vma_range_start = range_count;
+   }
+
+   if (submit->bind_result != VK_SUCCESS)
+      return;
+
+   if (!bo) {
+      /* KGSL rejects unbinding a range that is not fully bound, which
+       * happens when sparse residency unbinds pages that were never bound.
+       * Bind a placeholder over the whole range first so that the unbind
+       * that follows is always valid.
+       */
+      struct tu_bo *placeholder = kgsl_get_sparse_unbind_bo(device);
+      if (!placeholder) {
+         submit->bind_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         return;
+      }
+
+      for (uint64_t offset = 0; offset < size; offset += placeholder->size) {
+         struct kgsl_gpumem_bind_range bind_range = {
+            .child_offset = 0,
+            .target_offset = vma_offset + offset,
+            .length = MIN2(placeholder->size, size - offset),
+            .child_id = placeholder->gem_handle,
+            .op = KGSL_GPUMEM_RANGE_OP_BIND,
+         };
+         util_dynarray_append(&submit->ranges, bind_range);
+      }
    }
 
    struct kgsl_gpumem_bind_range range = {
@@ -2944,6 +2993,11 @@ kgsl_queue_submit(struct tu_queue *queue, void *submit,
                   struct vk_sync_signal *signals, uint32_t signal_count,
                   struct tu_u_trace_submission_data *u_trace_submission_data)
 {
+   struct tu_kgsl_queue_submit *kgsl_submit =
+      static_cast<struct tu_kgsl_queue_submit *>(submit);
+   if (kgsl_submit->bind_result != VK_SUCCESS)
+      return vk_error(queue, kgsl_submit->bind_result);
+
    switch (queue->device->physical_device->kgsl_sync_impl_type) {
    case TU_KGSL_SYNC_IMPL_TYPE_SYNCOBJ:
       return kgsl_queue_submit_syncobj(queue, submit,
@@ -3053,13 +3107,16 @@ static VkResult
 kgsl_device_init(struct tu_device *dev)
 {
    dev->fd = dev->physical_device->local_fd;
+   mtx_init(&dev->sparse_unbind_bo_mutex, mtx_plain);
    return VK_SUCCESS;
 }
 
 static void
 kgsl_device_finish(struct tu_device *dev)
 {
-   /* No-op */
+   if (dev->sparse_unbind_bo)
+      kgsl_bo_finish(dev, dev->sparse_unbind_bo);
+   mtx_destroy(&dev->sparse_unbind_bo_mutex);
 }
 
 static int
