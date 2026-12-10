@@ -3063,6 +3063,13 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
       /* note that blk ptr no longer valid, make that obvious: */
       b = NULL;
       break;
+   case nir_intrinsic_begin_invocation_interlock:
+   case nir_intrinsic_end_invocation_interlock:
+      /* Fragment shader interlock is only exposed on a8xx, where nothing is
+       * emitted for the critical section.
+       */
+      compile_assert(ctx, ctx->compiler->gen >= 8);
+      break;
    case nir_intrinsic_store_output:
    case nir_intrinsic_store_per_view_output:
       setup_output(ctx, intr);
