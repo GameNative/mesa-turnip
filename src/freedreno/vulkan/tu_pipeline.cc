@@ -2764,7 +2764,7 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       }
       if (builder->graphics_state.ia) {
          keys[MESA_SHADER_FRAGMENT].verts_per_prim =
-            tu_vertices_per_primitive(
+            tu_vertices_per_primitive((VkPrimitiveTopology)
                builder->graphics_state.ia->primitive_topology);
       }
    }
