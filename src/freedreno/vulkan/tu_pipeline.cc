@@ -810,6 +810,19 @@ tu6_emit_vpc_varying_modes(struct tu_cs *cs,
    }
 
    if (CHIP >= A8XX && fs && fs->per_vertex_inputs) {
+      /* With a mesh shader some varyings share a vec4 (per-primitive
+       * varyings, gl_Layer and gl_ViewportIndex), leave the components that
+       * another input reads alone.
+       */
+      BITSET_DECLARE(used, 128) = {};
+      for (int i = -1;
+           (i = ir3_next_varying(fs, i)) < static_cast<int>(fs->inputs_count);) {
+         unsigned end = MIN2(fs->inputs[i].inloc +
+                             util_last_bit(fs->inputs[i].compmask), 128);
+         if (fs->inputs[i].inloc < end)
+            BITSET_SET_RANGE(used, fs->inputs[i].inloc, end - 1);
+      }
+
       /* Fill the unused components of each varying with (0, ..., 0, 1). */
       for (int i = -1;
            (i = ir3_next_varying(fs, i)) < static_cast<int>(fs->inputs_count);) {
@@ -819,8 +832,11 @@ tu6_emit_vpc_varying_modes(struct tu_cs *cs,
             continue;
 
          for (unsigned c = comps; c < 4; c++) {
+            unsigned loc = fs->inputs[i].inloc + c;
+            if (loc >= 128 || BITSET_TEST(used, loc))
+               continue;
             tu6_set_vpc_varying_mode(interp_modes, ps_repl_modes,
-                                     &interp_regs, fs->inputs[i].inloc + c,
+                                     &interp_regs, loc,
                                      c == 3 ? INTERP_ONE : INTERP_ZERO);
          }
       }
