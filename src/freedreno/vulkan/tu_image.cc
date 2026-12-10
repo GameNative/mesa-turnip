@@ -593,6 +593,10 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
       force_linear_tile = true;
    }
 
+   /* 96-bit images are copied and cleared row by row, which needs linear. */
+   if (image->vk.format == VK_FORMAT_R32G32B32_SFLOAT)
+      force_linear_tile = true;
+
    /* No sense in tiling a 1D image, you'd just waste space and cache locality. */
    if (pCreateInfo->imageType == VK_IMAGE_TYPE_1D) {
       force_linear_tile = true;

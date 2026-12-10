@@ -3624,6 +3624,54 @@ copy_compressed(VkFormat format,
 
 template <chip CHIP>
 static void
+copy_buffer(struct tu_cmd_buffer *cmd,
+            uint64_t dst_va,
+            uint64_t src_va,
+            uint64_t size,
+            uint32_t block_size,
+            bool *unaligned_store);
+
+/* R32G32B32_SFLOAT images are always linear (see tu_image_init) and neither
+ * engine can render to a 96-bit format, so copies and clears move their rows
+ * as bytes.
+ */
+static bool
+tu_image_is_rgb32(const struct tu_image *image)
+{
+   return image->vk.format == VK_FORMAT_R32G32B32_SFLOAT;
+}
+
+static uint64_t
+tu_rgb32_image_va(const struct tu_image *image, uint32_t level, uint32_t layer,
+                  uint32_t x, uint32_t y)
+{
+   const struct fdl_layout *layout = &image->layout[0];
+   return image->iova + fdl_surface_offset(layout, level, layer) +
+          (uint64_t) y * fdl_pitch(layout, level) + (uint64_t) x * layout->cpp;
+}
+
+/* First layer (or 3D slice) a copy region addresses. */
+static uint32_t
+tu_rgb32_base_layer(const struct tu_image *image,
+                    const VkImageSubresourceLayers *subres, int32_t z)
+{
+   return image->vk.image_type == VK_IMAGE_TYPE_3D ? z : subres->baseArrayLayer;
+}
+
+template <chip CHIP>
+static void
+tu_copy_rgb32_rows(struct tu_cmd_buffer *cmd, uint64_t dst_va, uint64_t dst_pitch,
+                   uint64_t src_va, uint64_t src_pitch, uint64_t row_size,
+                   uint32_t rows, bool *unaligned_store)
+{
+   for (uint32_t y = 0; y < rows; y++) {
+      copy_buffer<CHIP>(cmd, dst_va + y * dst_pitch, src_va + y * src_pitch,
+                        row_size, 1, unaligned_store);
+   }
+}
+
+template <chip CHIP>
+static void
 tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
                         struct tu_buffer *src_buffer,
                         struct tu_image *dst_image,
@@ -3638,6 +3686,28 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
    enum pipe_format dst_format =
       copy_format(dst_image->vk.format, info->imageSubresource.aspectMask);
    const struct blit_ops *ops = &r2d_ops<CHIP>;
+
+   if (tu_image_is_rgb32(dst_image)) {
+      const uint32_t cpp = dst_image->layout[0].cpp;
+      const uint32_t level = info->imageSubresource.mipLevel;
+      const uint64_t src_pitch = (uint64_t) (info->bufferRowLength ?: info->imageExtent.width) * cpp;
+      const uint64_t src_layer_size =
+         src_pitch * (info->bufferImageHeight ?: info->imageExtent.height);
+      const uint32_t base = tu_rgb32_base_layer(dst_image, &info->imageSubresource,
+                                                info->imageOffset.z);
+      bool unaligned_store = false;
+
+      for (uint32_t i = 0; i < layers; i++) {
+         tu_copy_rgb32_rows<CHIP>(cmd,
+            tu_rgb32_image_va(dst_image, level, base + i, info->imageOffset.x, info->imageOffset.y),
+            fdl_pitch(&dst_image->layout[0], level),
+            vk_buffer_address(&src_buffer->vk, info->bufferOffset) + src_layer_size * i, src_pitch,
+            (uint64_t) info->imageExtent.width * cpp, info->imageExtent.height, &unaligned_store);
+      }
+
+      after_buffer_unaligned_buffer_store<CHIP>(cmd, unaligned_store);
+      return;
+   }
 
    /* special case for buffer to stencil */
    if (dst_image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
@@ -4046,6 +4116,25 @@ tu_copy_image_to_buffer(struct tu_cmd_buffer *cmd,
    enum pipe_format src_format =
       copy_format(src_image->vk.format, info->imageSubresource.aspectMask);
    const struct blit_ops *ops = &r2d_ops<CHIP>;
+
+   if (tu_image_is_rgb32(src_image)) {
+      const uint32_t cpp = src_image->layout[0].cpp;
+      const uint32_t level = info->imageSubresource.mipLevel;
+      const uint64_t dst_pitch = (uint64_t) (info->bufferRowLength ?: info->imageExtent.width) * cpp;
+      const uint64_t dst_layer_size =
+         dst_pitch * (info->bufferImageHeight ?: info->imageExtent.height);
+      const uint32_t base = tu_rgb32_base_layer(src_image, &info->imageSubresource,
+                                                info->imageOffset.z);
+
+      for (uint32_t i = 0; i < layers; i++) {
+         tu_copy_rgb32_rows<CHIP>(cmd,
+            vk_buffer_address(&dst_buffer->vk, info->bufferOffset) + dst_layer_size * i, dst_pitch,
+            tu_rgb32_image_va(src_image, level, base + i, info->imageOffset.x, info->imageOffset.y),
+            fdl_pitch(&src_image->layout[0], level),
+            (uint64_t) info->imageExtent.width * cpp, info->imageExtent.height, unaligned_store);
+      }
+      return;
+   }
 
    if (src_image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
        info->imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT) {
@@ -4525,6 +4614,33 @@ tu_CmdCopyImage2(VkCommandBuffer commandBuffer,
             info.dstSubresource.aspectMask = BIT(b);
             tu_copy_image_to_image<CHIP>(cmd, src_image, dst_image, &info);
          }
+         continue;
+      }
+
+      if (tu_image_is_rgb32(src_image) || tu_image_is_rgb32(dst_image)) {
+         const VkImageCopy2 *info = pCopyImageInfo->pRegions + i;
+         const uint32_t cpp = dst_image->layout[0].cpp;
+         const uint32_t layers =
+            MAX2(info->extent.depth, vk_image_subresource_layer_count(&dst_image->vk,
+                                                                      &info->dstSubresource));
+         const uint32_t src_base = tu_rgb32_base_layer(src_image, &info->srcSubresource,
+                                                       info->srcOffset.z);
+         const uint32_t dst_base = tu_rgb32_base_layer(dst_image, &info->dstSubresource,
+                                                       info->dstOffset.z);
+         bool unaligned_store = false;
+
+         for (uint32_t l = 0; l < layers; l++) {
+            tu_copy_rgb32_rows<CHIP>(cmd,
+               tu_rgb32_image_va(dst_image, info->dstSubresource.mipLevel, dst_base + l,
+                                 info->dstOffset.x, info->dstOffset.y),
+               fdl_pitch(&dst_image->layout[0], info->dstSubresource.mipLevel),
+               tu_rgb32_image_va(src_image, info->srcSubresource.mipLevel, src_base + l,
+                                 info->srcOffset.x, info->srcOffset.y),
+               fdl_pitch(&src_image->layout[0], info->srcSubresource.mipLevel),
+               (uint64_t) info->extent.width * cpp, info->extent.height, &unaligned_store);
+         }
+
+         after_buffer_unaligned_buffer_store<CHIP>(cmd, unaligned_store);
          continue;
       }
 
@@ -5422,6 +5538,54 @@ clear_image(struct tu_cmd_buffer *cmd,
    }
 }
 
+/* Writes one row of the clear color to command stream memory and copies it
+ * over every row of the cleared range.
+ */
+template <chip CHIP>
+static void
+tu_clear_rgb32_image(struct tu_cmd_buffer *cmd,
+                     struct tu_image *image,
+                     const VkClearColorValue *color,
+                     uint32_t range_count,
+                     const VkImageSubresourceRange *ranges)
+{
+   const uint32_t cpp = image->layout[0].cpp;
+   bool unaligned_store = false;
+
+   for (uint32_t r = 0; r < range_count; r++) {
+      const VkImageSubresourceRange *range = &ranges[r];
+      const uint32_t level_count = vk_image_subresource_level_count(&image->vk, range);
+      const uint32_t width = u_minify(image->vk.extent.width, range->baseMipLevel);
+
+      struct tu_cs_memory row;
+      VkResult result = tu_cs_alloc(&cmd->sub_cs, DIV_ROUND_UP(width * cpp, 64), 16, &row);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
+      for (uint32_t x = 0; x < width; x++)
+         memcpy((uint8_t *) row.map + x * cpp, color->float32, cpp);
+
+      for (uint32_t l = 0; l < level_count; l++) {
+         const uint32_t level = range->baseMipLevel + l;
+         const uint32_t level_width = u_minify(image->vk.extent.width, level);
+         const uint32_t height = u_minify(image->vk.extent.height, level);
+         const uint32_t layers = image->vk.image_type == VK_IMAGE_TYPE_3D ?
+            u_minify(image->vk.extent.depth, level) :
+            vk_image_subresource_layer_count(&image->vk, range);
+         const uint32_t base = image->vk.image_type == VK_IMAGE_TYPE_3D ? 0 : range->baseArrayLayer;
+
+         for (uint32_t i = 0; i < layers; i++) {
+            tu_copy_rgb32_rows<CHIP>(cmd, tu_rgb32_image_va(image, level, base + i, 0, 0),
+                                     fdl_pitch(&image->layout[0], level), row.iova, 0,
+                                     (uint64_t) level_width * cpp, height, &unaligned_store);
+         }
+      }
+   }
+
+   after_buffer_unaligned_buffer_store<CHIP>(cmd, unaligned_store);
+}
+
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdClearColorImage(VkCommandBuffer commandBuffer,
@@ -5435,6 +5599,12 @@ tu_CmdClearColorImage(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_image, image, image_h);
 
    trace_start_clear_color_image(&cmd->trace, &cmd->cs, cmd, image->vk.format);
+
+   if (tu_image_is_rgb32(image)) {
+      tu_clear_rgb32_image<CHIP>(cmd, image, pColor, rangeCount, pRanges);
+      trace_end_clear_color_image(&cmd->trace, &cmd->cs);
+      return;
+   }
 
    bool use_generic_clear = use_generic_clear_for_image_clear(cmd, image);
    if (use_generic_clear) {

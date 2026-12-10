@@ -282,6 +282,16 @@ tu_physical_device_get_format_properties(
       }
    }
 
+   /* R32G32B32_SFLOAT images are linear and copied and cleared row by row
+    * as bytes, which makes them usable as sampled images.
+    */
+   if (supported_tex && vk_format == VK_FORMAT_R32G32B32_SFLOAT) {
+      optimal |= VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+                 VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+                 VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+                 VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+   }
+
    if (supported_color) {
       assert(supported_tex);
       optimal |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
@@ -686,6 +696,7 @@ tu_get_image_format_properties(
       if (info->type != VK_IMAGE_TYPE_2D ||
           info->tiling != VK_IMAGE_TILING_OPTIMAL ||
           !tiling_possible(info->format) ||
+          info->format == VK_FORMAT_R32G32B32_SFLOAT ||
           (info->usage & VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT))
          return tu_image_unsupported_format(pImageFormatProperties);
    }
