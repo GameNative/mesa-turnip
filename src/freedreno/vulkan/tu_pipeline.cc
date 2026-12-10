@@ -2749,9 +2749,21 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       }
    }
 
+   /* A fragment shader behind a native mesh shader reads its inputs where
+    * the mesh shader writes them, and the mesh output layout depends on the
+    * fragment shader, so both are recompiled when linking libraries.
+    */
+   const bool link_fs_mesh =
+      builder->num_libraries &&
+      builder->device->physical_device->mesh_shader_mode ==
+         TU_MESH_SHADER_NATIVE &&
+      (pipeline->active_stages &
+       (VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT)) ==
+         (VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT);
+
    if ((builder->create_flags &
         VK_PIPELINE_CREATE_2_LINK_TIME_OPTIMIZATION_BIT_EXT) ||
-       link_fs_primitive) {
+       link_fs_primitive || link_fs_mesh) {
       for (unsigned i = 0; i < builder->num_libraries; i++) {
          struct tu_graphics_lib_pipeline *library = builder->libraries[i];
 
@@ -2778,6 +2790,11 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
             tu_vertices_per_primitive((VkPrimitiveTopology)
                builder->graphics_state.ia->primitive_topology);
       }
+   }
+
+   if (link_fs_mesh && builder->graphics_state.mv) {
+      keys[MESA_SHADER_FRAGMENT].multiview_mask =
+         builder->graphics_state.mv->view_mask;
    }
 
    struct tu_nir_shaders *nir_shaders = NULL;
