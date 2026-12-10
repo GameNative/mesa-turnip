@@ -633,6 +633,13 @@ struct fd_dev_info {
        * instructions.
        */
       bool has_cat4_rpt_quirk;
+
+      /* The VS reads gl_DrawID, gl_BaseVertex and gl_BaseInstance from
+       * sysval registers filled in by CP_DRAW_INDIRECT_MULTI (see
+       * VFD_CNTL_DRAW_PARAMS) instead of from driver params, and direct
+       * draws are emitted as CP_DRAW_INDIRECT_MULTI so the CP supplies them.
+       */
+      bool has_hw_vs_draw_params;
    } props;
 
 #define FD_QUIRK(info, name) (info)->quirks.name

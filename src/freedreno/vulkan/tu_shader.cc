@@ -2970,6 +2970,14 @@ tu6_emit_vs(struct tu_cs *cs,
                   A6XX_VFD_CNTL_1_REGID4INST(instanceid_regid) |
                   A6XX_VFD_CNTL_1_REGID4PRIMID(vs_primitiveid_regid) |
                   A6XX_VFD_CNTL_1_REGID4VIEWID(viewid_regid));
+
+   if (CHIP >= A8XX) {
+      tu_cs_emit_regs(cs, VFD_CNTL_DRAW_PARAMS(CHIP,
+         .regid4drawid = ir3_find_sysval_regid(vs, SYSTEM_VALUE_DRAW_ID),
+         .regid4basevertex = ir3_find_sysval_regid(vs, SYSTEM_VALUE_BASE_VERTEX),
+         .regid4baseinstance = ir3_find_sysval_regid(vs, SYSTEM_VALUE_BASE_INSTANCE),
+         .unk24 = regid(63, 0)));
+   }
 }
 TU_GENX(tu6_emit_vs);
 

@@ -3592,6 +3592,15 @@ by a particular renderpass/blit.
 		<bitfield name="INSTANCE" pos="1" type="boolean"/>
 	</reg32>
 
+	<reg32 offset="0xa00a" name="VFD_CNTL_DRAW_PARAMS" variants="A8XX-" usage="draw">
+		<!-- registers that receive the draw parameters filled in by
+		     CP_DRAW_INDIRECT_MULTI -->
+		<bitfield name="REGID4DRAWID" low="0" high="7" type="a3xx_regid"/>
+		<bitfield name="REGID4BASEVERTEX" low="8" high="15" type="a3xx_regid"/>
+		<bitfield name="REGID4BASEINSTANCE" low="16" high="23" type="a3xx_regid"/>
+		<bitfield name="UNK24" low="24" high="31" type="a3xx_regid"/>
+	</reg32>
+
 	<reg32 offset="0xa00e" name="VFD_INDEX_OFFSET" usage="draw"/>
 	<reg32 offset="0xa00f" name="VFD_INSTANCE_START_OFFSET" usage="draw"/>
 	<array offset="0xa010" name="VFD_VERTEX_BUFFER" stride="4" length="32" usage="draw">

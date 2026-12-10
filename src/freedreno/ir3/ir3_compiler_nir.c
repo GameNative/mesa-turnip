@@ -3013,18 +3013,41 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
       break;
    case nir_intrinsic_load_base_vertex:
    case nir_intrinsic_load_first_vertex:
+      if (ctx->compiler->info->props.has_hw_vs_draw_params) {
+         if (!ctx->base_vertex) {
+            ctx->base_vertex =
+               create_sysval_input(ctx, SYSTEM_VALUE_BASE_VERTEX, 0x1);
+         }
+         dst[0] = ctx->base_vertex;
+         break;
+      }
       dst[0] = create_driver_param(ctx, IR3_DP_VS(vtxid_base));
       break;
    case nir_intrinsic_load_is_indexed_draw:
       dst[0] = create_driver_param(ctx, IR3_DP_VS(is_indexed_draw));
       break;
    case nir_intrinsic_load_draw_id:
+      if (ctx->compiler->info->props.has_hw_vs_draw_params) {
+         if (!ctx->draw_id) {
+            ctx->draw_id = create_sysval_input(ctx, SYSTEM_VALUE_DRAW_ID, 0x1);
+         }
+         dst[0] = ctx->draw_id;
+         break;
+      }
       dst[0] = create_driver_param(ctx, IR3_DP_VS(draw_id));
       break;
    case nir_intrinsic_load_draw_id_offset_ir3:
       dst[0] = create_driver_param(ctx, IR3_DP_VS(draw_id_offset));
       break;
    case nir_intrinsic_load_base_instance:
+      if (ctx->compiler->info->props.has_hw_vs_draw_params) {
+         if (!ctx->base_instance) {
+            ctx->base_instance =
+               create_sysval_input(ctx, SYSTEM_VALUE_BASE_INSTANCE, 0x1);
+         }
+         dst[0] = ctx->base_instance;
+         break;
+      }
       dst[0] = create_driver_param(ctx, IR3_DP_VS(instid_base));
       break;
    case nir_intrinsic_load_view_index: {
@@ -5877,6 +5900,52 @@ writes_3d_image(nir_shader *nir)
    return false;
 }
 
+/* With draw parameters in hardware sysvals, the binning VS has to receive the
+ * same sysvals as the non-binning VS: create the ones it does not read itself
+ * and keep all of them alive.
+ */
+static void
+keep_binning_vs_sysvals(struct ir3_context *ctx,
+                        struct ir3_shader_variant *so)
+{
+   static const struct {
+      gl_system_value sysval;
+      size_t ctx_offset;
+   } sysvals[] = {
+      { SYSTEM_VALUE_VERTEX_ID, offsetof(struct ir3_context, vertex_id) },
+      { SYSTEM_VALUE_INSTANCE_ID, offsetof(struct ir3_context, instance_id) },
+      { SYSTEM_VALUE_BASE_VERTEX, offsetof(struct ir3_context, base_vertex) },
+      { SYSTEM_VALUE_BASE_INSTANCE, offsetof(struct ir3_context, base_instance) },
+      { SYSTEM_VALUE_DRAW_ID, offsetof(struct ir3_context, draw_id) },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(sysvals); i++) {
+      struct ir3_instruction **instr =
+         (struct ir3_instruction **)((char *)ctx + sysvals[i].ctx_offset);
+
+      if (*instr ||
+          ir3_find_sysval_regid(so->nonbinning, sysvals[i].sysval) ==
+             regid(63, 0))
+         continue;
+
+      *instr = create_sysval_input(ctx, sysvals[i].sysval, 0x1);
+   }
+
+   foreach_input (in, ctx->ir) {
+      switch (in->input.sysval) {
+      case SYSTEM_VALUE_VERTEX_ID:
+      case SYSTEM_VALUE_INSTANCE_ID:
+      case SYSTEM_VALUE_BASE_VERTEX:
+      case SYSTEM_VALUE_BASE_INSTANCE:
+      case SYSTEM_VALUE_DRAW_ID:
+         array_insert(in->block, in->block->keeps, in);
+         break;
+      default:
+         break;
+      }
+   }
+}
+
 int
 ir3_compile_shader_nir(struct ir3_compiler *compiler,
                        struct ir3_shader *shader,
@@ -6066,6 +6135,9 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
        */
       if (ctx->compiler->gen >= 6 && so->binning_pass &&
           so->type == MESA_SHADER_VERTEX) {
+         if (ctx->compiler->info->props.has_hw_vs_draw_params)
+            keep_binning_vs_sysvals(ctx, so);
+
          for (int i = 0; i < ctx->ninputs; i++) {
             struct ir3_instruction *in = ctx->inputs[i];
 
