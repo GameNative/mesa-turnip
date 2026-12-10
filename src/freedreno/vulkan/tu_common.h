@@ -139,7 +139,11 @@
  *
  * However we can dynamically carve it up.
  */
-#define TU_MESH_SYSMEM_BUFFER_SIZE (512 * 1024)
+#define TU_MESH_SYSMEM_BUFFER_SIZE 0x2073000
+
+/* Most task and mesh chunks a single AQE dispatch is given. */
+#define TU_MESH_MAX_TASK_CHUNK_COUNT 256
+#define TU_MESH_MAX_MESH_CHUNK_COUNT 4096
 
 /* We sample the fragment density map on the CPU, so technically the
  * minimum/maximum texel size is arbitrary. However sizes smaller than the

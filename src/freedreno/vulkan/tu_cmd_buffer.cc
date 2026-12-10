@@ -10016,25 +10016,45 @@ tu_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
 }
 TU_GENX(tu_CmdDrawIndirectByteCountEXT);
 
+/* The mesh shader scratch memory is created with the first mesh draw and
+ * zeroed before it is first used.
+ */
 static uint64_t
-tu_get_mesh_iova(struct tu_device *dev)
+tu_get_mesh_iova(struct tu_cmd_buffer *cmd)
 {
-   if (!dev->mesh_bo) {
+   struct tu_device *dev = cmd->device;
+
+   if (!p_atomic_read(&dev->mesh_bo)) {
       mtx_lock(&dev->mutex);
       if (!dev->mesh_bo) {
-         tu_bo_init_new(dev, NULL, &dev->mesh_bo, TU_MESH_SYSMEM_BUFFER_SIZE, TU_BO_ALLOC_INTERNAL_RESOURCE,
-                        "mesh");
+         struct tu_bo *bo;
+         VkResult result =
+            tu_bo_init_new(dev, NULL, &bo, TU_MESH_SYSMEM_BUFFER_SIZE,
+                           (enum tu_bo_alloc_flags)(TU_BO_ALLOC_ALLOW_DUMP |
+                                                    TU_BO_ALLOC_INTERNAL_RESOURCE),
+                           "mesh_aqe_memory");
+         if (result == VK_SUCCESS) {
+            result = tu_bo_map(dev, bo, NULL);
+            if (result == VK_SUCCESS) {
+               memset(bo->map, 0, TU_MESH_SYSMEM_BUFFER_SIZE);
+               p_atomic_set(&dev->mesh_bo, bo);
+            } else {
+               tu_bo_finish(dev, bo);
+            }
+         }
+         if (result != VK_SUCCESS)
+            vk_command_buffer_set_error(&cmd->vk, result);
       }
       mtx_unlock(&dev->mutex);
    }
 
-   return dev->mesh_bo->iova;
+   return dev->mesh_bo ? dev->mesh_bo->iova : 0;
 }
 
 static void
 tu_emit_mesh_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
-   uint64_t sysmem_base = tu_get_mesh_iova(cmd->device);
+   uint64_t sysmem_base = tu_get_mesh_iova(cmd);
    uint64_t gmem_base = cmd->device->physical_device->gmem_base;
 
    const struct tu_mesh_buffer_layout *layout = &cmd->state.program->mesh_layout;
