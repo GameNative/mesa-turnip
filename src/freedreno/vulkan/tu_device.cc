@@ -199,6 +199,34 @@ is_kgsl(struct tu_instance *instance)
    return strcmp(instance->knl->name, "kgsl") == 0;
 }
 
+/* Mesh and task shaders are only exposed on A8XX. The native path keeps the
+ * mesh output in GMEM and needs at least 18 MiB of it. The compute path is
+ * opt-in through tu_compute_mesh_shader and needs 32 KiB of shared memory
+ * for the emulated stages.
+ */
+static enum tu_mesh_shader_mode
+tu_choose_mesh_shader_mode(struct tu_physical_device *device)
+{
+   struct tu_instance *instance = device->instance;
+
+   if (instance->drirc.misc.disable_mesh_shader || device->info->chip < 8)
+      return TU_MESH_SHADER_NONE;
+
+   if (instance->drirc.misc.compute_mesh_shader) {
+      return device->info->cs_shared_mem_size >= 32 * 1024 ?
+         TU_MESH_SHADER_COMPUTE : TU_MESH_SHADER_NONE;
+   }
+
+   /* KGSL does not reliably report whether the AQE is enabled, so only the
+    * DRM backends require the kernel to say so.
+    */
+   if (device->gmem_size >= 18 * 1024 * 1024 &&
+       (is_kgsl(instance) || device->has_aqe))
+      return TU_MESH_SHADER_NATIVE;
+
+   return TU_MESH_SHADER_NONE;
+}
+
 static uint32_t
 tu_subgroup_size(const struct tu_physical_device *device)
 {
@@ -373,7 +401,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
       .EXT_memory_budget = true,
-      .EXT_mesh_shader = device->has_aqe,
+      .EXT_mesh_shader = device->mesh_shader_mode != TU_MESH_SHADER_NONE,
       .EXT_multi_draw = true,
       .EXT_multisampled_render_to_single_sampled = true,
       .EXT_mutable_descriptor_type = true,
@@ -973,11 +1001,13 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->bufferDeviceAddressAllocationAlignment = true;
 
    /* VK_EXT_mesh_shader */
-   features->meshShader = true;
-   features->taskShader = true;
-   features->multiviewMeshShader = false; /* TODO */
-   features->primitiveFragmentShadingRateMeshShader = true;
-   features->meshShaderQueries = false; /* TODO */
+   features->meshShader = pdevice->mesh_shader_mode != TU_MESH_SHADER_NONE;
+   features->taskShader = pdevice->mesh_shader_mode != TU_MESH_SHADER_NONE;
+   features->multiviewMeshShader = false;
+   features->primitiveFragmentShadingRateMeshShader =
+      pdevice->mesh_shader_mode == TU_MESH_SHADER_NATIVE &&
+      pdevice->info->props.has_primitive_shading_rate;
+   features->meshShaderQueries = false;
 }
 
 static void
@@ -1137,9 +1167,14 @@ tu_get_physical_device_properties_1_3(struct tu_physical_device *pdevice,
    p->requiredSubgroupSizeStages =
       p->minSubgroupSize == p->maxSubgroupSize
          ? VK_SHADER_STAGE_ALL
-         : (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
-            (pdevice->has_aqe ? (VK_SHADER_STAGE_MESH_BIT_EXT |
-                                 VK_SHADER_STAGE_TASK_BIT_EXT) : 0));
+         : (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+   /* The compute path runs task and mesh shaders as compute shaders, so they
+    * can take a required subgroup size like compute.
+    */
+   if (pdevice->mesh_shader_mode == TU_MESH_SHADER_COMPUTE) {
+      p->requiredSubgroupSizeStages |=
+         VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
+   }
 
    p->maxInlineUniformBlockSize = MAX_INLINE_UBO_RANGE;
    p->maxPerStageDescriptorInlineUniformBlocks = MAX_INLINE_UBOS;
@@ -1369,7 +1404,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
    tu_get_physical_device_properties_1_3(pdevice, props);
 
    /* VK_KHR_compute_shader_derivatives */
-   props->meshAndTaskShaderDerivatives = pdevice->has_aqe;
+   props->meshAndTaskShaderDerivatives = pdevice->info->chip >= 8;
 
    /* VK_KHR_fragment_shading_rate */
    if (pdevice->info->props.has_attachment_shading_rate) {
@@ -1689,46 +1724,47 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->maxBufferDeviceAddressAllocationAlignment = 1 << 20;
 
    /* VK_EXT_mesh_shader */
+   bool compute_mesh = pdevice->mesh_shader_mode == TU_MESH_SHADER_COMPUTE;
    props->maxTaskWorkGroupTotalCount = 1u << 22;
    props->maxTaskWorkGroupCount[0] =
       props->maxTaskWorkGroupCount[1] =
       props->maxTaskWorkGroupCount[2] = 65535;
-   props->maxTaskWorkGroupInvocations = props->maxComputeWorkGroupInvocations;
-   props->maxTaskWorkGroupSize[0] = props->maxComputeWorkGroupSize[0];
-   props->maxTaskWorkGroupSize[1] = props->maxComputeWorkGroupSize[1];
-   props->maxTaskWorkGroupSize[2] = props->maxComputeWorkGroupSize[2];
+   props->maxTaskWorkGroupInvocations = compute_mesh ? 128 : 1024;
+   props->maxTaskWorkGroupSize[0] =
+      props->maxTaskWorkGroupSize[1] =
+      props->maxTaskWorkGroupSize[2] = compute_mesh ? 128 : 1024;
    /* This limit is arbitrary, but too-large task payloads will not perform well since it will limit occupancy. */
    props->maxTaskPayloadSize = 16384;
-   props->maxTaskSharedMemorySize = props->maxComputeSharedMemorySize;
-   props->maxTaskPayloadAndSharedMemorySize = props->maxTaskSharedMemorySize + props->maxTaskPayloadSize;
+   props->maxTaskSharedMemorySize = 32768;
+   props->maxTaskPayloadAndSharedMemorySize = compute_mesh ? 32768 : 49152;
    /* Limited so that we can use 24-bit multiplies in the task shader. */
    props->maxMeshWorkGroupTotalCount = 1u << 22;
    /* This is limited since the mesh shader workgroup count from the task shader is 16 bits per component. */
    props->maxMeshWorkGroupCount[0] =
       props->maxMeshWorkGroupCount[1] =
       props->maxMeshWorkGroupCount[2] = 65535;
-   props->maxMeshWorkGroupInvocations = props->maxComputeWorkGroupInvocations;
-   props->maxMeshWorkGroupSize[0] = props->maxComputeWorkGroupSize[0];
-   props->maxMeshWorkGroupSize[1] = props->maxComputeWorkGroupSize[1];
-   props->maxMeshWorkGroupSize[2] = props->maxComputeWorkGroupSize[2];
-   props->maxMeshSharedMemorySize = props->maxComputeSharedMemorySize;
+   props->maxMeshWorkGroupInvocations = compute_mesh ? 128 : 256;
+   props->maxMeshWorkGroupSize[0] =
+      props->maxMeshWorkGroupSize[1] =
+      props->maxMeshWorkGroupSize[2] = compute_mesh ? 128 : 256;
+   props->maxMeshSharedMemorySize = 28672;
+   props->maxMeshPayloadAndSharedMemorySize = compute_mesh ? 16384 + 28672 : 28672;
    /* The actual limit is determined by what will fit in GMEM, but larger sizes will lead to terrible performance. */
    props->maxMeshOutputMemorySize = 32768;
-   props->maxMeshPayloadAndSharedMemorySize = props->maxMeshSharedMemorySize + props->maxTaskPayloadSize;
-   props->maxMeshPayloadAndOutputMemorySize = props->maxMeshOutputMemorySize + props->maxTaskPayloadSize;
+   props->maxMeshPayloadAndOutputMemorySize = 16384 + 32768;
    props->maxMeshOutputComponents = 128;
    props->maxMeshOutputVertices = 256;
    props->maxMeshOutputPrimitives = 256; /* limited by max size of meshlet visibility stream */
-   props->maxMeshOutputLayers = 256; /* limited by HW output format */
-   props->maxMeshMultiviewViewCount = MAX_VIEWS;
-   props->meshOutputPerVertexGranularity = 1;
-   props->meshOutputPerPrimitiveGranularity = 1;
-   props->maxPreferredTaskWorkGroupInvocations = 1024;
-   props->maxPreferredMeshWorkGroupInvocations = 256;
-   props->prefersLocalInvocationVertexOutput = false;
-   props->prefersLocalInvocationPrimitiveOutput = false;
-   props->prefersCompactVertexOutput = false;
-   props->prefersCompactPrimitiveOutput = false;
+   props->maxMeshOutputLayers = compute_mesh ? 8 : 256;
+   props->maxMeshMultiviewViewCount = compute_mesh ? 1 : 6;
+   props->meshOutputPerVertexGranularity = compute_mesh ? 1 : 32;
+   props->meshOutputPerPrimitiveGranularity = compute_mesh ? 1 : 32;
+   props->maxPreferredTaskWorkGroupInvocations = compute_mesh ? 64 : 1024;
+   props->maxPreferredMeshWorkGroupInvocations = compute_mesh ? 128 : 256;
+   props->prefersLocalInvocationVertexOutput = compute_mesh;
+   props->prefersLocalInvocationPrimitiveOutput = compute_mesh;
+   props->prefersCompactVertexOutput = compute_mesh;
+   props->prefersCompactPrimitiveOutput = compute_mesh;
 }
 
 static const struct vk_pipeline_cache_object_ops *const cache_import_ops[] = {
@@ -1840,6 +1876,7 @@ tu_physical_device_init(struct tu_physical_device *device,
    }
 
    device->expose_double_threadsize = info.props.supports_double_threadsize && !instance->drirc.misc.restrict_subgroup_size_64;
+   device->mesh_shader_mode = tu_choose_mesh_shader_mode(device);
 
    device->level1_dcache_size = util_cache_granularity();
    device->has_cached_non_coherent_memory =

@@ -82,6 +82,16 @@ struct tu_queue_family {
 
 extern uint64_t os_page_size;
 
+enum tu_mesh_shader_mode {
+   TU_MESH_SHADER_NONE,
+   /* Task and mesh shaders run on the hardware mesh pipeline (AQE). */
+   TU_MESH_SHADER_NATIVE,
+   /* Task and mesh shaders are compiled to compute and drawn through a
+    * generated vertex shader.
+    */
+   TU_MESH_SHADER_COMPUTE,
+};
+
 struct tu_physical_device
 {
    struct vk_physical_device vk;
@@ -124,6 +134,7 @@ struct tu_physical_device
    bool has_set_iova;
    bool has_raytracing;
    bool has_aqe;
+   enum tu_mesh_shader_mode mesh_shader_mode;
    bool has_vm_bind;
    /* Whether a sparse queue can be created. */
    bool has_sparse;

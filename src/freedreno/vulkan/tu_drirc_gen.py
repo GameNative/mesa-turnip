@@ -116,6 +116,13 @@ def declare_options():
           "Override compute shader version to force recompilation when TU_BUILD_ID_OVERRIDE is enabled.",
           c_name="override_compute_shader_version"),
 
+        B("tu_disable_mesh_shader", False,
+          "Disable mesh and task shaders for applications requiring the ordinary graphics path",
+          c_name="disable_mesh_shader"),
+        B("tu_compute_mesh_shader", False,
+          "Execute mesh and task shaders through compute and generated vertex stages",
+          c_name="compute_mesh_shader"),
+
         B("tu_enable_texel_buffer_emulation", False,
           "Emulate texel buffers to allow a higher limit for elements that is in line with what some D3D12 games expect",
           c_name="enable_texel_buffer_emulation"),
