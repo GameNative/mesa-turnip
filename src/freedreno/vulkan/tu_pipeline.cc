@@ -2732,6 +2732,12 @@ tu6_emit_viewport(struct tu_cs *cs,
     */
    bool zero_one_depth_clamp = CHIP >= A7XX && !rs->depth_clamp_enable;
 
+   /* With VK_EXT_depth_range_unrestricted, depth is not clamped to [0,1]
+    * when depth clamp is disabled.
+    */
+   bool depth_range_unrestricted =
+      cs->device->vk.enabled_extensions.EXT_depth_range_unrestricted;
+
    for (uint32_t i = 0; i < vp->viewport_count; i++) {
       const VkViewport *viewport = &vp->viewports[i];
       float zmin, zmax;
@@ -2739,7 +2745,11 @@ tu6_emit_viewport(struct tu_cs *cs,
       if (vp->depth_clamp_mode == VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
          zmin = vp->depth_clamp_range.minDepthClamp;
          zmax = vp->depth_clamp_range.maxDepthClamp;
-      } else if (zero_one_depth_clamp) {
+      } else if (zero_one_depth_clamp && depth_range_unrestricted &&
+                 CHIP >= A8XX) {
+         zmin = -FLT_MAX;
+         zmax = FLT_MAX;
+      } else if (zero_one_depth_clamp && !depth_range_unrestricted) {
          zmin = 0.0f;
          zmax = 1.0f;
       } else {
