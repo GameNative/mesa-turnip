@@ -1799,23 +1799,23 @@ vk_kgsl_sync_file_wait(struct vk_device *_device,
       if (!infinite)
          timespec_from_nsec(&abstime, abs_timeout_ns);
 
-      pthread_mutex_lock(&device->submit_mutex);
+      mtx_lock(&device->submit_mutex);
       while (sync_file->state == VK_KGSL_SYNC_FILE_STATE_UNSIGNALED) {
          int ret = infinite ?
-            pthread_cond_wait(&device->timeline_cond, &device->submit_mutex) :
-            pthread_cond_timedwait(&device->timeline_cond,
-                                   &device->submit_mutex, &abstime);
-         if (ret != 0) {
-            pthread_mutex_unlock(&device->submit_mutex);
-            if (ret == ETIMEDOUT)
+            u_cnd_monotonic_wait(&device->timeline_cond,
+                                 &device->submit_mutex) :
+            u_cnd_monotonic_timedwait(&device->timeline_cond,
+                                      &device->submit_mutex, &abstime);
+         if (ret != thrd_success) {
+            mtx_unlock(&device->submit_mutex);
+            if (ret == thrd_timedout)
                return VK_TIMEOUT;
 
             return vk_errorf(_device, VK_ERROR_UNKNOWN,
-                             "sync_file pending wait failed: %s",
-                             strerror(ret));
+                             "sync_file pending wait failed: %d", ret);
          }
       }
-      pthread_mutex_unlock(&device->submit_mutex);
+      mtx_unlock(&device->submit_mutex);
    }
 
    if (sync_file->state == VK_KGSL_SYNC_FILE_STATE_SIGNALED)
