@@ -14,6 +14,7 @@
 
 #include "tu_cs.h"
 #include "tu_descriptor_set.h"
+#include "tu_mesh.h"
 #include "tu_suballoc.h"
 
 struct tu_inline_ubo
@@ -24,6 +25,9 @@ struct tu_inline_ubo
 
    /* If true, push the base address instead */
    bool push_address;
+
+   /* Push the mesh shading ring address instead of descriptor data */
+   bool mesh_ring;
 
    /* Push it to this location in the const file, in vec4s */
    unsigned const_offset_vec4;
@@ -49,7 +53,7 @@ struct tu_const_state
    struct tu_push_constant_range push_consts;
    uint32_t dynamic_offset_loc;
    unsigned num_inline_ubos;
-   struct tu_inline_ubo ubos[MAX_INLINE_UBOS];
+   struct tu_inline_ubo ubos[MAX_INLINE_UBOS + 1];
    uint32_t num_bindless_base_addresses;
    uint32_t bindless_base_const_offset_vec4;
 
@@ -59,11 +63,68 @@ struct tu_const_state
    struct ir3_driver_ubo bindless_base_addrs_ubo;
 };
 
+#define TU_MESH_LAYOUT_NONE_8  0xff
+#define TU_MESH_LAYOUT_NONE_16 0xffff
+
+/* Output layout of a native mesh shader. Outputs are written both to
+ * workgroup shared memory and to the AQE buffers; the byte offsets below
+ * are in shared memory unless noted otherwise. The command stream and the
+ * passthrough vertex stage read the per-vertex record layout from here.
+ */
+struct tu_mesh_layout {
+   uint32_t idx_base;          /* primitive index records */
+   uint32_t idx_shared_base;
+   uint32_t idx_stride;        /* bytes per primitive index record */
+   uint32_t vtx_base;          /* per-vertex records */
+   uint32_t vtx_stride;        /* bytes per vertex */
+   uint32_t prim_base;         /* per-primitive records */
+   uint32_t prim_stride;       /* bytes per primitive */
+   uint32_t layer_base;        /* u32 per primitive */
+   uint32_t viewport_base;     /* u32 per primitive */
+   uint32_t cull_base;         /* u32 per primitive */
+   uint32_t shading_rate_base; /* u32 per primitive */
+   uint32_t counts_base;       /* {vertex count, primitive count} */
+   uint32_t shared_size;
+   uint32_t max_vertices;
+   uint32_t max_primitives;
+   uint32_t vertex_count;      /* SetMeshOutputs with constant arguments */
+   uint32_t primitive_count;
+
+   uint8_t verts_per_prim;
+   uint8_t num_vtx_regs;
+   uint8_t num_prim_attrs;
+   uint8_t num_vtx_regs_no_pos_psiz;
+   uint8_t primid_extra_regs;
+   uint8_t layer_reg;
+   uint8_t viewport_reg;
+   uint8_t clip_mask;
+   uint8_t cull_mask;
+   uint8_t writes_layer;
+   uint8_t layer_from_view;
+   uint8_t writes_viewport;
+   uint8_t writes_cull_primitive;
+   uint8_t writes_shading_rate;
+   uint8_t writes_primitive_id;
+   uint8_t reads_draw_id;
+   uint8_t reads_num_workgroups;
+   uint8_t dynamic_counts;
+   uint8_t counts_emitted;
+
+   /* Indexed by gl_varying_slot. */
+   uint8_t vtx_comps[64];
+   uint8_t prim_comps[64];
+   uint8_t vtx_reg[64];        /* vec4 register of the output in a vertex */
+   uint8_t vtx_comp[64];       /* first component inside that register */
+   uint16_t vtx_off[64];       /* byte offset in a vertex record */
+   uint16_t prim_off[64];      /* byte offset in a primitive record */
+};
+
 struct tu_shader
 {
    struct vk_pipeline_cache_object base;
 
    const struct ir3_shader_variant *variant;
+
    const struct ir3_shader_variant *safe_const_variant;
 
    struct tu_suballoc_bo bo;
@@ -124,7 +185,23 @@ struct tu_shader
          bool read_only_input_attachments;
       } fs;
    };
+
+   /* Mesh and task shaders compiled to compute. */
+   struct tu_mesh_state cmesh;
+
+   /* Output layout of a native mesh shader. */
+   struct tu_mesh_layout aqe_layout;
 };
+
+/* Whether a mesh shader runs on the hardware mesh pipeline. Mesh and task
+ * shaders compiled for the compute path are compute variants instead.
+ */
+static inline bool
+tu_shader_is_native_mesh(const struct tu_shader *shader)
+{
+   return shader && shader->variant &&
+          shader->variant->type == MESA_SHADER_MESH;
+}
 
 struct tu_shader_key {
    unsigned multiview_mask;
@@ -154,6 +231,8 @@ struct tu_shader_key {
  */
 struct tu_shader_info {
    bool per_layer_viewport;
+   struct tu_mesh_state mesh;
+   struct tu_mesh_layout aqe_layout;
 };
 
 extern const struct vk_pipeline_cache_object_ops tu_shader_ops;
@@ -176,6 +255,30 @@ tu_nir_lower_ray_queries(nir_shader *nir);
 
 bool
 tu_nir_lower_demote_samples(nir_shader *nir);
+
+bool
+tu_nir_prepare_task_aqe(nir_shader *nir);
+
+bool
+tu_nir_prepare_mesh_aqe(nir_shader *nir);
+
+bool
+tu_nir_lower_task_aqe(nir_shader *nir);
+
+bool
+tu_nir_lower_mesh_aqe(nir_shader *nir, struct tu_mesh_layout *layout,
+                      bool no_fs, uint32_t fs_per_vertex_var_mask);
+
+void
+tu_nir_mesh_aqe_link_fs(nir_shader *mesh, const nir_shader *fs,
+                        uint32_t *fs_per_vertex_var_mask);
+
+void
+tu_mesh_aqe_fs_key(const struct tu_mesh_layout *layout,
+                   struct ir3_shader_key *key);
+
+uint32_t
+tu_fs_sysval_regs(const struct ir3_shader_variant *fs);
 
 nir_shader *
 tu_spirv_to_nir(struct tu_device *dev,
@@ -270,6 +373,9 @@ tu_init_empty_shaders(struct tu_device *device);
 
 void
 tu_destroy_empty_shaders(struct tu_device *device);
+
+VkResult
+tu_init_mesh_shading(struct tu_device *device);
 
 void
 tu_shader_destroy(struct tu_device *dev,

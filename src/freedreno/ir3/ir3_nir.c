@@ -1210,7 +1210,7 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
       OPT(s, ir3_nir_lower_shuffle, shader);
    }
 
-   if (mesa_shader_stage_is_compute(s->info.stage)) {
+   if (mesa_shader_stage_uses_workgroup(s->info.stage)) {
       bool progress = false;
       NIR_PASS(progress, s, ir3_nir_lower_subgroup_id_cs, shader);
 
@@ -1570,7 +1570,7 @@ ir3_nir_set_threadsize(struct ir3_shader_variant *v, const nir_shader *s)
    if (v->shader_options.real_wavesize != IR3_SINGLE_OR_DOUBLE)
       return;
 
-   if (mesa_shader_stage_is_compute(v->type)) {
+   if (mesa_shader_stage_uses_workgroup(v->type)) {
       struct ir3_compiler *compiler = v->compiler;
       const shader_info *info = &s->info;
       unsigned threads_per_wg = info->workgroup_size[0] *
@@ -1927,13 +1927,26 @@ ir3_get_driver_param_info(const nir_shader *shader,
       param_info->offset = IR3_DP_CS(base_group_x);
       break;
    case nir_intrinsic_load_num_workgroups:
-      param_info->offset = IR3_DP_CS(num_work_groups_x);
+      switch (shader->info.stage) {
+      case MESA_SHADER_MESH:
+         param_info->offset = IR3_DP_MESH(num_work_groups_x);
+         break;
+      case MESA_SHADER_TASK:
+         param_info->offset = IR3_DP_TASK(num_work_groups_x);
+         break;
+      case MESA_SHADER_COMPUTE:
+      case MESA_SHADER_KERNEL:
+         param_info->offset = IR3_DP_CS(num_work_groups_x);
+         break;
+      default:
+         UNREACHABLE("unknown stage");
+      }
       break;
    case nir_intrinsic_load_workgroup_size:
       param_info->offset = IR3_DP_CS(local_group_size_x);
       break;
    case nir_intrinsic_load_subgroup_size:
-      if (mesa_shader_stage_is_compute(shader->info.stage)) {
+      if (mesa_shader_stage_uses_workgroup(shader->info.stage)) {
          param_info->offset = IR3_DP_CS(subgroup_size);
       } else if (shader->info.stage == MESA_SHADER_FRAGMENT) {
          param_info->offset = IR3_DP_FS(subgroup_size);

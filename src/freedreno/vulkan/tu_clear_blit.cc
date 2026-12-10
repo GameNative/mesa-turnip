@@ -13,6 +13,7 @@
 #include "util/format_rgb9e5.h"
 #include "util/format_srgb.h"
 #include "util/half_float.h"
+#include "util/u_debug.h"
 
 #include "common/freedreno_gpu_event.h"
 #include "common/freedreno_lrz.h"
@@ -1235,7 +1236,7 @@ r3d_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs, enum r3d_type type,
       tu_cs_emit_regs(cs, VPC_PC_CNTL(CHIP));
    }
 
-   tu6_emit_vpc<CHIP>(cs, vs, NULL, NULL, NULL, fs);
+   tu6_emit_vpc<CHIP>(cs, vs, NULL, NULL, NULL, fs, NULL);
 
    if (CHIP >= A7XX) {
       tu_cs_emit_regs(cs, SP_RENDER_CNTL(CHIP, .fs_disable = false));
@@ -1270,7 +1271,6 @@ r3d_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs, enum r3d_type type,
    if (CHIP >= A7XX || cs->device->physical_device->info->props.is_a702) {
       tu_cs_emit_regs(cs, VPC_PS_RAST_CNTL(CHIP, POLYMODE6_TRIANGLES));
    }
-
 
    if (CHIP >= A8XX) {
       tu_cs_emit_regs(cs, GRAS_SU_STEREO_CNTL(CHIP));
@@ -3921,6 +3921,59 @@ copy_buffer(struct tu_cmd_buffer *cmd,
    ops->teardown(cmd, cs);
 }
 
+/* TU_FF7_CP_COPY and TU_FF7_CP_UPDATE move dword-aligned buffer copies and
+ * small buffer updates from the 2D blitter to the CP on A8XX, which writes
+ * memory directly. They are meant for Final Fantasy VII Rebirth.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(tu_ff7_cp_copy, "TU_FF7_CP_COPY", false)
+DEBUG_GET_ONCE_BOOL_OPTION(tu_ff7_cp_update, "TU_FF7_CP_UPDATE", false)
+
+/* Largest CP_MEMCPY and CP_MEM_WRITE payloads, in dwords. */
+#define TU_CP_MEMCPY_MAX_DWORDS    0x40000
+#define TU_CP_MEM_WRITE_MAX_DWORDS 1024
+
+template <chip CHIP>
+static void
+tu_cp_buffer_access_begin(struct tu_cmd_buffer *cmd)
+{
+   tu_flush_for_access<CHIP>(cmd->device, &cmd->state.cache, TU_ACCESS_NONE,
+                             (enum tu_cmd_access_mask)(TU_ACCESS_SYSMEM_READ |
+                                                       TU_ACCESS_SYSMEM_WRITE));
+   cmd->state.cache.flush_bits |=
+      TU_CMD_FLAG_WAIT_FOR_IDLE | TU_CMD_FLAG_WAIT_FOR_ME;
+   tu_emit_cache_flush<CHIP>(cmd);
+}
+
+template <chip CHIP>
+static void
+tu_cp_buffer_access_end(struct tu_cmd_buffer *cmd)
+{
+   tu_cs_emit_pkt7(&cmd->cs, CP_WAIT_MEM_WRITES, 0);
+   tu_flush_for_access<CHIP>(cmd->device, &cmd->state.cache,
+                             TU_ACCESS_SYSMEM_WRITE, TU_ACCESS_NONE);
+}
+
+template <chip CHIP>
+static void
+tu_cp_copy_buffer(struct tu_cmd_buffer *cmd, uint64_t dst_va, uint64_t src_va,
+                  uint64_t size)
+{
+   uint64_t dwords = size / 4;
+
+   while (dwords) {
+      uint32_t count = MIN2(dwords, TU_CP_MEMCPY_MAX_DWORDS);
+
+      tu_cs_emit_pkt7(&cmd->cs, CP_MEMCPY, 5);
+      tu_cs_emit(&cmd->cs, count);
+      tu_cs_emit_qw(&cmd->cs, src_va);
+      tu_cs_emit_qw(&cmd->cs, dst_va);
+
+      dwords -= count;
+      src_va += count * 4;
+      dst_va += count * 4;
+   }
+}
+
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
@@ -3931,6 +3984,33 @@ tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_buffer, dst_buffer, pCopyBufferInfo->dstBuffer);
 
    trace_start_copy_buffer(&cmd->trace, &cmd->cs, cmd);
+
+   if (CHIP >= A8XX && debug_get_option_tu_ff7_cp_copy()) {
+      bool aligned = true;
+      uint32_t total_size = 0;
+      for (unsigned i = 0; i < pCopyBufferInfo->regionCount; ++i) {
+         const VkBufferCopy2 *region = &pCopyBufferInfo->pRegions[i];
+         total_size += region->size;
+         aligned &= ((vk_buffer_address(&src_buffer->vk, region->srcOffset) |
+                      vk_buffer_address(&dst_buffer->vk, region->dstOffset) |
+                      region->size) & 3) == 0;
+      }
+
+      if (aligned) {
+         tu_cp_buffer_access_begin<CHIP>(cmd);
+         for (unsigned i = 0; i < pCopyBufferInfo->regionCount; ++i) {
+            const VkBufferCopy2 *region = &pCopyBufferInfo->pRegions[i];
+            tu_cp_copy_buffer<CHIP>(cmd,
+                                    vk_buffer_address(&dst_buffer->vk, region->dstOffset),
+                                    vk_buffer_address(&src_buffer->vk, region->srcOffset),
+                                    region->size);
+         }
+         tu_cp_buffer_access_end<CHIP>(cmd);
+
+         trace_end_copy_buffer(&cmd->trace, &cmd->cs, total_size, false);
+         return;
+      }
+   }
 
    /* Choose the largest common block size for all copy regions
     * to prevent WaW hazards when potentially performing non-overlapping
@@ -3979,6 +4059,33 @@ tu_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
+
+   /* dstOffset and dataSize are dword aligned for vkCmdUpdateBuffer. */
+   if (CHIP >= A8XX && dataSize <= 4096 && debug_get_option_tu_ff7_cp_update()) {
+      trace_start_update_buffer(&cmd->trace, &cmd->cs, cmd);
+
+      tu_cp_buffer_access_begin<CHIP>(cmd);
+
+      uint64_t dst_va = vk_buffer_address(&buffer->vk, dstOffset);
+      const uint32_t *data = (const uint32_t *) pData;
+      uint32_t dwords = dataSize / 4;
+      while (dwords) {
+         uint32_t count = MIN2(dwords, TU_CP_MEM_WRITE_MAX_DWORDS);
+
+         tu_cs_emit_pkt7(&cmd->cs, CP_MEM_WRITE, 2 + count);
+         tu_cs_emit_qw(&cmd->cs, dst_va);
+         tu_cs_emit_array(&cmd->cs, data, count);
+
+         dwords -= count;
+         data += count;
+         dst_va += count * 4;
+      }
+
+      tu_cp_buffer_access_end<CHIP>(cmd);
+
+      trace_end_update_buffer(&cmd->trace, &cmd->cs, dataSize, false);
+      return;
+   }
 
    struct tu_cs_memory tmp;
    VkResult result = tu_cs_alloc(&cmd->sub_cs, DIV_ROUND_UP(dataSize, 64), 64 / 4, &tmp);

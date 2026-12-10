@@ -70,7 +70,7 @@ struct tu_nir_shaders
    /* This is optional, and is only filled out when a library pipeline is
     * compiled with RETAIN_LINK_TIME_OPTIMIZATION_INFO.
     */
-   nir_shader *nir[MESA_SHADER_STAGES];
+   nir_shader *nir[MESA_SHADER_MESH_STAGES];
 };
 
 extern const struct vk_pipeline_cache_object_ops tu_nir_shaders_ops;
@@ -106,11 +106,13 @@ struct tu_program_state
       struct tu_draw_state vpc_state;
       struct tu_draw_state fs_state;
 
+      uint64_t mesh_shader_descriptor;
+
       struct tu_push_constant_range shared_consts;
 
-      struct tu_program_descriptor_linkage link[MESA_SHADER_STAGES];
+      struct tu_program_descriptor_linkage link[MESA_SHADER_MESH_STAGES];
 
-      char stage_blake3[MESA_SHADER_STAGES][BLAKE3_HEX_LEN];
+      char stage_blake3[MESA_SHADER_MESH_STAGES][BLAKE3_HEX_LEN];
 
       unsigned dynamic_descriptor_offsets[MAX_SETS];
 
@@ -222,7 +224,7 @@ struct tu_pipeline
    /* draw states for the pipeline */
    struct tu_draw_state load_state;
 
-   struct tu_shader *shaders[MESA_SHADER_STAGES];
+   struct tu_shader *shaders[MESA_SHADER_MESH_STAGES];
 
    struct tu_program_state program;
 
@@ -249,7 +251,7 @@ struct tu_graphics_lib_pipeline {
    struct {
       nir_shader *nir;
       struct tu_shader_key key;
-   } shaders[MESA_SHADER_FRAGMENT + 1];
+   } shaders[MESA_SHADER_MESH_STAGES];
 
    /* Used to stitch together an overall layout for the final pipeline. */
    struct tu_descriptor_set_layout *layouts[MAX_SETS];
@@ -320,6 +322,21 @@ template <chip CHIP>
 void
 tu6_emit_shared_consts_enable(struct tu_crb &crb, bool shared_consts_enable);
 
+void
+tu6_emit_dynamic_offset(struct tu_cs *cs,
+                        const struct ir3_shader_variant *xs,
+                        const struct tu_shader *shader,
+                        const struct tu_program_state *program);
+
+/* VPC linking of the passthrough vertex stage of a native mesh pipeline:
+ * every output keeps the location of its register, and the slots in
+ * direct_slots are passed to VPC without a link entry.
+ */
+struct tu_mesh_vpc {
+   uint64_t direct_slots;
+   uint8_t first_loc;
+};
+
 template <chip CHIP>
 void
 tu6_emit_vpc(struct tu_cs *cs,
@@ -327,7 +344,27 @@ tu6_emit_vpc(struct tu_cs *cs,
              const struct ir3_shader_variant *hs,
              const struct ir3_shader_variant *ds,
              const struct ir3_shader_variant *gs,
-             const struct ir3_shader_variant *fs);
+             const struct ir3_shader_variant *fs,
+             const struct tu_mesh_vpc *mesh);
+
+/* Size of the native mesh shader descriptor in dwords. */
+#define TU8_MESH_DESCRIPTOR_DWORDS 20
+
+/* Command stream space used by tu8_emit_mesh_program_state() in dwords. */
+uint32_t
+tu8_mesh_program_state_size(const struct tu_mesh_layout *layout,
+                            uint32_t fs_dwords);
+
+void
+tu8_emit_mesh_program_state(struct tu_cs *sub_cs,
+                            struct tu_program_state *prog,
+                            const struct tu_mesh_layout *layout,
+                            const struct tu_shader *task,
+                            const struct tu_shader *mesh,
+                            struct tu_shader *fs_shader,
+                            struct tu_draw_state fs_state,
+                            const struct ir3_shader_variant *fs,
+                            bool real_fs);
 
 void
 tu_fill_render_pass_state(struct vk_render_pass_state *rp,
