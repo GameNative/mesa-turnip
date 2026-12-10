@@ -448,8 +448,13 @@ tu_physical_device_get_format_properties(
    if (vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT)
       linear = 0;
 
-   if (vk_format == VK_FORMAT_R8_UINT)
+   /* GRAS_QUALITY_BUFFER_INFO takes the attachment's tile mode, so linear
+    * shading rate attachments work too.
+    */
+   if (vk_format == VK_FORMAT_R8_UINT) {
       optimal |= VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+      linear |= VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+   }
 
    if (vk_acceleration_struct_vtx_format_supported(vk_format))
       buffer |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
