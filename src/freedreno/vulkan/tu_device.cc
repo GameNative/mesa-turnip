@@ -130,6 +130,15 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
    _mesa_blake3_update(&ctx, &device->uche_trap_base, sizeof(device->uche_trap_base));
    _mesa_blake3_update(&ctx, &device->compiler_options,
                        sizeof(device->compiler_options));
+
+   /* Task and mesh shaders compile differently for each mesh shader path,
+    * so cached shaders must not be shared between them.
+    */
+   static const char mesh_layout_salt[] =
+      "tu-mesh-layout-cache-v1-routing-fix-r1-shuffle-r1-bytewrap-r1-retained-blob-v1";
+   _mesa_blake3_update(&ctx, mesh_layout_salt, strlen(mesh_layout_salt));
+   _mesa_blake3_update(&ctx, &device->mesh_shader_mode,
+                       sizeof(device->mesh_shader_mode));
    _mesa_blake3_final(&ctx, blake3);
 
    memcpy(uuid, blake3, VK_UUID_SIZE);
@@ -1875,6 +1884,8 @@ tu_physical_device_init(struct tu_physical_device *device,
 
    tu_physical_device_compiler_options_init(device, instance);
 
+   device->mesh_shader_mode = tu_choose_mesh_shader_mode(device);
+
    if (tu_device_get_cache_uuid(device, device->cache_uuid)) {
       result = vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
                                  "cannot generate UUID");
@@ -1882,7 +1893,6 @@ tu_physical_device_init(struct tu_physical_device *device,
    }
 
    device->expose_double_threadsize = info.props.supports_double_threadsize && !instance->drirc.misc.restrict_subgroup_size_64;
-   device->mesh_shader_mode = tu_choose_mesh_shader_mode(device);
 
    device->level1_dcache_size = util_cache_granularity();
    device->has_cached_non_coherent_memory =
