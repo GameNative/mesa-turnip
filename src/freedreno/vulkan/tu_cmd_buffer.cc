@@ -3798,9 +3798,12 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_lrz_tiling_begin<CHIP>(cmd, cs);
 
    /* tu_lrz_tiling_begin() can accumulate additional flushes. If that happens
-    * CB should be disabled, so it's safe to just emit them here.
+    * CB should be disabled, so it's safe to just emit them here. The
+    * tu_sync_renderpass_cache flush already ran on BR above; adding it again
+    * here would run it on BV when concurrent binning is used.
     */
-   tu_sync_renderpass_cache<CHIP>(cmd);
+   if (!use_cb)
+      tu_sync_renderpass_cache<CHIP>(cmd);
    tu_emit_cache_flush_ccu<CHIP>(cmd, cs, TU_CMD_CCU_GMEM);
 
    tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
