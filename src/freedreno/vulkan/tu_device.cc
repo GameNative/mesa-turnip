@@ -1851,8 +1851,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
    };
 
    /* VK_VALVE_fragment_density_map_layered */
-   props->maxFragmentDensityMapLayers =
-      pdevice->info->props.has_hw_multiview ? MAX_VIEWS : 1;
+   props->maxFragmentDensityMapLayers = MAX_VIEWS;
 
    /* VK_QCOM_image_processing */
    props->maxWeightFilterPhases = 1024;
