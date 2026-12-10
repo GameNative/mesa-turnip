@@ -878,7 +878,12 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
     * explicit DMA-BUF imports). The external allocator doesn't reserve space
     * for LRZ, so appending it would overflow past the allocation.
     */
-   if (util_format_has_depth(desc) && device->use_lrz && !plane_layouts) {
+   /* The LRZ buffer has one layer per array layer, but rendering to a 3D
+    * depth image (a8xx) can use its depth slices as layers. Leave LRZ out
+    * of 3D images rather than size it for every slice.
+    */
+   if (util_format_has_depth(desc) && device->use_lrz && !plane_layouts &&
+       image->vk.image_type != VK_IMAGE_TYPE_3D) {
       /* If FDM offset is enabled, then the LRZ image will be shifted over. We
        * have to overallocate it, but we have no idea how large the tiles it's
        * used with will be. Try to calculate a maximum size of tile that would
