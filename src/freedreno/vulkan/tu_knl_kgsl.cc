@@ -119,7 +119,7 @@ kgsl_timeline_signal_ioctl(int fd,
 
 static int
 kgsl_timeline_wait_ioctl(int fd,
-                         int timeout_ms,
+                         uint64_t abs_timeout_ns,
                          struct kgsl_timeline_val *timeline_vals,
                          uint32_t count,
                          uint32_t flags)
@@ -131,11 +131,14 @@ kgsl_timeline_wait_ioctl(int fd,
       .flags = flags
    };
 
-   if (timeout_ms >= 0) {
-      req.tv_sec = timeout_ms / 1000;
-      req.tv_nsec = (int64_t)(timeout_ms % 1000) * 1000000;
-   } else {
+   /* The relative timeout keeps nanosecond precision. */
+   if (abs_timeout_ns == UINT64_MAX) {
       req.tv_sec = req.tv_nsec = INT64_MAX;
+   } else {
+      uint64_t now = os_time_get_nano();
+      uint64_t rel = abs_timeout_ns > now ? abs_timeout_ns - now : 0;
+      req.tv_sec = rel / 1000000000ull;
+      req.tv_nsec = rel % 1000000000ull;
    }
 
    return ioctl(fd, IOCTL_KGSL_TIMELINE_WAIT, &req);
@@ -1655,7 +1658,7 @@ vk_kgsl_timeline_init(struct vk_device *_device,
                                         initial_value, &timeline->id);
    if (ret) {
       return vk_errorf(_device, VK_ERROR_OUT_OF_HOST_MEMORY,
-                       "kgsl_timeline_create failed: %m");
+                       "KGSL timeline creation failed: %s", strerror(errno));
    }
    return VK_SUCCESS;
 }
@@ -1667,7 +1670,11 @@ vk_kgsl_timeline_finish(struct vk_device *_device,
    struct tu_device *device = container_of(_device, struct tu_device, vk);
    struct vk_kgsl_timeline *timeline = container_of(sync, struct vk_kgsl_timeline, vk);
 
-   kgsl_timeline_destroy_ioctl(device->physical_device->local_fd, timeline->id);
+   if (timeline->id) {
+      kgsl_timeline_destroy_ioctl(device->physical_device->local_fd,
+                                  timeline->id);
+      timeline->id = 0;
+   }
 }
 
 static VkResult
@@ -1692,8 +1699,8 @@ vk_kgsl_timeline_signal_many(struct vk_device *_device,
    STACK_ARRAY_FINISH(timeline_vals);
 
    if (ret) {
-      result = vk_errorf(_device, VK_ERROR_UNKNOWN,
-                         "kgsl_timeline_signal failed: %m");
+      result = vk_device_set_lost(_device, "KGSL timeline signal failed: %s",
+                                  strerror(errno));
    }
    return result;
 }
@@ -1737,7 +1744,7 @@ vk_kgsl_timeline_wait_many(struct vk_device *_device,
    VkResult result = VK_SUCCESS;
    while (true) {
       int ret = kgsl_timeline_wait_ioctl(device->physical_device->local_fd,
-                                         get_relative_ms(abs_timeout_ns),
+                                         abs_timeout_ns,
                                          timeline_vals, wait_count, flag);
       if (!ret)
          break;
@@ -1748,8 +1755,8 @@ vk_kgsl_timeline_wait_many(struct vk_device *_device,
       if (error == EBUSY || error == ETIMEDOUT)
          result = VK_TIMEOUT;
       else
-         result = vk_errorf(_device, VK_ERROR_UNKNOWN,
-                           "kgsl_timeline_wait failed: %s", strerror(error));
+         result = vk_device_set_lost(_device, "KGSL timeline wait failed: %s",
+                                     strerror(error));
       break;
    }
 
@@ -1768,8 +1775,8 @@ vk_kgsl_timeline_get_value(struct vk_device *_device,
    int ret = kgsl_timeline_query_ioctl(device->physical_device->local_fd,
                                        timeline->id, value);
    if (ret) {
-      return vk_errorf(_device, VK_ERROR_UNKNOWN,
-                       "kgsl_timeline_query failed: %m");
+      return vk_device_set_lost(_device, "KGSL timeline query failed: %s",
+                                strerror(errno));
    }
    return VK_SUCCESS;
 }
