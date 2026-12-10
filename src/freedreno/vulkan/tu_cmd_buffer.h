@@ -83,12 +83,11 @@ enum tu_cmd_dirty_bits
    TU_CMD_DIRTY_TCS = BIT(17),
    TU_CMD_DIRTY_VS = BIT(18),
    TU_CMD_DIRTY_RAST = BIT(19),
-   TU_CMD_DIRTY_MESH = BIT(20),
-
    /* all draw states were disabled and need to be re-enabled: */
    TU_CMD_DIRTY_DRAW_STATE = BIT(20),
 
-   TU_CMD_DIRTY_DYNAMIC_FEEDBACK = BIT(21)
+   TU_CMD_DIRTY_DYNAMIC_FEEDBACK = BIT(21),
+   TU_CMD_DIRTY_MESH = BIT(22),
 };
 
 /* There are only three cache domains we have to care about: the CCU, or
