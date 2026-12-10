@@ -79,3 +79,49 @@ ir3_nir_lower_load_barycentric_at_offset(nir_shader *shader)
       shader, ir3_nir_lower_load_barycentric_at_offset_filter,
       ir3_nir_lower_load_barycentric_at_offset_instr, NULL);
 }
+
+/**
+ * This pass lowers load_barycentric_coord_at_sample/at_offset to
+ * load_barycentric_coord_ir3 of a load_barycentric_at_offset, which the pass
+ * above then lowers. A sample is turned into its offset from the pixel
+ * center.
+ */
+
+static bool
+ir3_nir_lower_barycentric_coord_at_offset_instr(nir_builder *b,
+                                                nir_intrinsic_instr *intr,
+                                                void *data)
+{
+   nir_def *off;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_barycentric_coord_at_sample:
+      off = nir_fadd_imm(b, nir_load_sample_pos_from_id(b, 32, intr->src[0].ssa),
+                         -0.5);
+      break;
+   case nir_intrinsic_load_barycentric_coord_at_offset:
+      off = intr->src[0].ssa;
+      break;
+   default:
+      return false;
+   }
+
+   enum glsl_interp_mode interp_mode = nir_intrinsic_interp_mode(intr);
+   nir_def *ij =
+      nir_load_barycentric_at_offset(b, 32, off, .interp_mode = interp_mode);
+   nir_def_replace(&intr->def, nir_load_barycentric_coord_ir3(
+                                  b, 32, ij, .interp_mode = interp_mode));
+   return true;
+}
+
+bool
+ir3_nir_lower_barycentric_coord_at_offset(nir_shader *shader)
+{
+   assert(shader->info.stage == MESA_SHADER_FRAGMENT);
+
+   return nir_shader_intrinsics_pass(
+      shader, ir3_nir_lower_barycentric_coord_at_offset_instr,
+      nir_metadata_control_flow, NULL);
+}

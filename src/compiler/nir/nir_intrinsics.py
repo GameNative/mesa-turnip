@@ -1726,6 +1726,10 @@ barrier("preamble_end_ir3")
 # as elect, except that it doesn't require helper invocations. Used by preambles.
 intrinsic("elect_any_ir3", dest_comp=1, flags=[CAN_ELIMINATE])
 
+# IR3-specific barycentric coordinate (gl_BaryCoordEXT) for the given ij,
+# src[] = { ij }.
+barycentric("coord_ir3", 3, [2])
+
 # IR3-specific intrinsic for stc. Should be used in the shader preamble.
 store("const_ir3", [], indices=[BASE])
 

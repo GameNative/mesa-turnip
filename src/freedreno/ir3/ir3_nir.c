@@ -1038,9 +1038,11 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
    MESA_TRACE_FUNC();
 
    if (s->info.stage == MESA_SHADER_FRAGMENT) {
-      /* NOTE: nir_opt_barycentric comes first, since it
-       * produces load_barycentric_at_offset:
+      /* NOTE: ir3_nir_lower_barycentric_coord_at_offset and
+       * nir_opt_barycentric come first, since they produce
+       * load_barycentric_at_offset:
        */
+      NIR_PASS(_, s, ir3_nir_lower_barycentric_coord_at_offset);
       NIR_PASS(_, s, nir_opt_barycentric, true);
       NIR_PASS(_, s, ir3_nir_lower_load_sample_pos);
       NIR_PASS(_, s, ir3_nir_lower_load_barycentric_at_offset);
@@ -2140,18 +2142,21 @@ ir3_nir_intrinsic_barycentric_sysval(nir_intrinsic_instr *intr)
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_coord_pixel:
       if (interp_mode == INTERP_MODE_NOPERSPECTIVE)
          sysval = SYSTEM_VALUE_BARYCENTRIC_LINEAR_PIXEL;
       else
          sysval = SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL;
       break;
    case nir_intrinsic_load_barycentric_centroid:
+   case nir_intrinsic_load_barycentric_coord_centroid:
       if (interp_mode == INTERP_MODE_NOPERSPECTIVE)
          sysval = SYSTEM_VALUE_BARYCENTRIC_LINEAR_CENTROID;
       else
          sysval = SYSTEM_VALUE_BARYCENTRIC_PERSP_CENTROID;
       break;
    case nir_intrinsic_load_barycentric_sample:
+   case nir_intrinsic_load_barycentric_coord_sample:
       if (interp_mode == INTERP_MODE_NOPERSPECTIVE)
          sysval = SYSTEM_VALUE_BARYCENTRIC_LINEAR_SAMPLE;
       else
