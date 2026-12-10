@@ -4113,6 +4113,11 @@ tu_shader_key_subgroup_size(struct tu_shader_key *key,
          if (subgroup_info) {
             if (subgroup_info->requiredSubgroupSize == dev->compiler->info->threadsize_base) {
                api_wavesize = IR3_SINGLE_ONLY;
+            } else if (dev->instance->drirc.misc.advertise_wave32_compat &&
+                       subgroup_info->requiredSubgroupSize <
+                          dev->compiler->info->threadsize_base) {
+               /* Only advertised for compatibility, compile at the base size. */
+               api_wavesize = IR3_SINGLE_ONLY;
             } else {
                assert(subgroup_info->requiredSubgroupSize == dev->compiler->info->threadsize_base * 2);
                api_wavesize = IR3_DOUBLE_ONLY;
