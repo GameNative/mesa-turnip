@@ -2570,6 +2570,11 @@ tu6_emit_cs_config(struct tu_cs *cs,
    tu_crb crb = cs->crb(0);
 
    uint32_t shared_size = MAX2((static_cast<int>(v->shared_size) - 1) / 1024, 1);
+   /* Mesh and task shaders keep their outputs in shared memory too, which
+    * can go past the 32 KiB the field encodes.
+    */
+   if (is_mesh_task)
+      shared_size = MIN2(shared_size, 31);
    enum a6xx_const_ram_mode mode =
       v->constlen > 256 ? CONSTLEN_512 :
       (v->constlen > 192 ? CONSTLEN_256 :
