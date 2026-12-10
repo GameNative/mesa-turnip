@@ -1186,7 +1186,7 @@ tu_get_physical_device_properties_1_3(struct tu_physical_device *pdevice,
    /* The compute path runs task and mesh shaders as compute shaders, so they
     * can take a required subgroup size like compute.
     */
-   if (pdevice->mesh_shader_mode == TU_MESH_SHADER_COMPUTE) {
+   if (pdevice->instance->drirc.misc.compute_mesh_shader) {
       p->requiredSubgroupSizeStages |=
          VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
    }
