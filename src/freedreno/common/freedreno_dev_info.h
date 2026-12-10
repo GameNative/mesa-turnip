@@ -628,6 +628,11 @@ struct fd_dev_info {
        * atomics are still lowered to a compare-and-swap loop.
        */
       bool has_native_64b_image_umax;
+
+      /* Repeated (rptN) cat4 instructions must be expanded into individual
+       * instructions.
+       */
+      bool has_cat4_rpt_quirk;
    } props;
 
 #define FD_QUIRK(info, name) (info)->quirks.name
