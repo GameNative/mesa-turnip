@@ -44,6 +44,7 @@ libtu_files = files(
   'tu_cs.cc',
   'tu_device.cc',
   'tu_descriptor_set.cc',
+  'tu_device_generated_commands.cc',
   'tu_dynamic_rendering.cc',
   'tu_event.cc',
   'tu_formats.cc',

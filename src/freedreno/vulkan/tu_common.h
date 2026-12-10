@@ -161,6 +161,7 @@ enum tu_predicate_bit {
    TU_PREDICATE_SUBSAMPLED_NO_FAST_STORE = 7,
    TU_PREDICATE_NON_SUBSAMPLED_FAST_STORE = 8,
    TU_PREDICATE_NON_SUBSAMPLED_NO_FAST_STORE = 9,
+   TU_PREDICATE_DGC_SEQUENCE = 10,
 };
 
 /* Onchip timestamp register layout. */
