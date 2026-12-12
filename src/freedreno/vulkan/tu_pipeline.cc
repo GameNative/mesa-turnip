@@ -2320,6 +2320,23 @@ tu_pipeline_allocate_cs(struct tu_device *dev,
 }
 
 static void
+tu_pipeline_trim_cs(struct tu_device *dev, struct tu_pipeline *pipeline)
+{
+   if (unlikely(dev->vk.memory_trace_data.is_enabled) ||
+       pipeline->cs.status != VK_SUCCESS || !pipeline->bo.bo)
+      return;
+
+   uint32_t *start = static_cast<uint32_t *>(tu_suballoc_bo_map(&pipeline->bo));
+   assert(pipeline->cs.cur >= start && pipeline->cs.cur <= pipeline->cs.end);
+   uint32_t used = (pipeline->cs.cur - start) * sizeof(uint32_t);
+   pipeline->cs.end = pipeline->cs.cur;
+
+   mtx_lock(&dev->pipeline_mutex);
+   tu_suballoc_bo_trim(&dev->pipeline_suballoc, &pipeline->bo, used);
+   mtx_unlock(&dev->pipeline_mutex);
+}
+
+static void
 tu_append_executable(struct tu_pipeline *pipeline,
                      const struct ir3_shader_variant *variant,
                      char *nir_from_spirv)
@@ -5777,6 +5794,7 @@ tu_pipeline_builder_build(struct tu_pipeline_builder *builder,
    }
 
    tu_pipeline_builder_emit_state<CHIP>(builder, *pipeline);
+   tu_pipeline_trim_cs(builder->device, *pipeline);
 
    if ((*pipeline)->type == TU_PIPELINE_GRAPHICS_LIB) {
       struct tu_graphics_lib_pipeline *library =
@@ -6228,6 +6246,7 @@ tu_compute_pipeline_create(VkDevice device,
 
    if (CHIP == A6XX) {
       tu6_emit_load_state(dev, &pipeline->base, layout);
+      tu_pipeline_trim_cs(dev, &pipeline->base);
    }
 
    tu_append_executable(&pipeline->base, v, nir_initial_disasm);

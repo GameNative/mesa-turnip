@@ -114,6 +114,22 @@ tu_suballoc_bo_alloc(struct tu_suballoc_bo *suballoc_bo,
 }
 
 void
+tu_suballoc_bo_trim(struct tu_suballocator *suballoc,
+                    struct tu_suballoc_bo *suballoc_bo,
+                    uint32_t used_size)
+{
+   assert(used_size <= suballoc_bo->size);
+   if (!suballoc->bo || suballoc->bo != suballoc_bo->bo)
+      return;
+
+   uint64_t offset = suballoc_bo->iova - suballoc->bo->iova;
+   if (offset + suballoc_bo->size == suballoc->next_offset) {
+      suballoc_bo->size = used_size;
+      suballoc->next_offset = offset + used_size;
+   }
+}
+
+void
 tu_suballoc_bo_free(struct tu_suballocator *suballoc, struct tu_suballoc_bo *bo)
 {
    if (!bo->bo)

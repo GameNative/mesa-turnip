@@ -3454,6 +3454,17 @@ tu_upload_shader(struct tu_device *dev,
       }
    }
 
+   if (likely(!dev->vk.memory_trace_data.is_enabled) &&
+       shader->cs.status == VK_SUCCESS && shader->bo.bo) {
+      uint32_t *start = static_cast<uint32_t *>(tu_suballoc_bo_map(&shader->bo));
+      assert(shader->cs.cur >= start && shader->cs.cur <= shader->cs.end);
+      uint32_t used = (shader->cs.cur - start) * sizeof(uint32_t);
+      shader->cs.end = shader->cs.cur;
+      mtx_lock(&dev->pipeline_mutex);
+      tu_suballoc_bo_trim(&dev->shader_suballoc, &shader->bo, used);
+      mtx_unlock(&dev->pipeline_mutex);
+   }
+
    return VK_SUCCESS;
 }
 
