@@ -11144,6 +11144,36 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
          iova = consts.iova;
       } else if (direct_indirect_load) {
          iova = info->indirect;
+      } else if (TU_DEBUG(INDIRECT_SLOT) &&
+                 cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+         /* Copy the group counts into a slot of this dispatch's own, made of
+          * whole 64-byte cache lines that no earlier GPU work in this command
+          * buffer has touched. Nothing can still be reading it and UCHE
+          * cannot hold a stale copy of it, so unlike the shared slot below
+          * this needs neither the idle waits nor the cache invalidate. A
+          * secondary may run more than once per submit, so it keeps the
+          * shared path.
+          */
+         struct tu_cs_memory slot;
+         uint32_t lines = DIV_ROUND_UP(MAX2(num_consts, 12u), 16);
+         VkResult result = tu_cs_alloc(&cmd->sub_cs, lines, 16, &slot);
+         if (result != VK_SUCCESS) {
+            vk_command_buffer_set_error(&cmd->vk, result);
+            return;
+         }
+         memset(slot.map, 0, lines * 16 * sizeof(uint32_t));
+         slot.map[IR3_DP_CS(subgroup_size)] = subgroup_size;
+         slot.map[IR3_DP_CS(subgroup_id_shift)] = subgroup_shift;
+
+         for (uint32_t i = 0; i < 3; i++) {
+            tu_cs_emit_pkt7(cs, CP_MEM_TO_MEM, 5);
+            tu_cs_emit(cs, 0);
+            tu_cs_emit_qw(cs, slot.iova + i * sizeof(uint32_t));
+            tu_cs_emit_qw(cs, info->indirect + i * sizeof(uint32_t));
+         }
+         tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+
+         iova = slot.iova;
       } else {
          /* Vulkan guarantees only 4 byte alignment for indirect_offset.
           * However, CP_LOAD_STATE.EXT_SRC_ADDR needs 16 byte alignment.
