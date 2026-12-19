@@ -82,6 +82,7 @@ struct tu_subpass
    struct tu_subpass_attachment depth_stencil_attachment;
 
    uint32_t fsr_attachment;
+   bool fsr_attachment_inherited;
    VkExtent2D fsr_attachment_texel_size;
 
    /*  When using dynamic rendering depth and stencil attachments may be

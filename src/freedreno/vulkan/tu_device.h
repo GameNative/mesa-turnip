@@ -364,7 +364,10 @@ enum tu_coarse_reason {
    TU_COARSE_OFF,
    TU_COARSE_FORCED,
    TU_COARSE_BAKED,
-   TU_COARSE_APP_RATE,
+   TU_COARSE_FORCED_APP_1X1,
+   TU_COARSE_APP_COARSE,
+   TU_COARSE_ATTACHMENT,
+   TU_COARSE_PRIMITIVE_RATE,
    TU_COARSE_NO_DEPTH,
    TU_COARSE_DEPTH_OFF,
    TU_COARSE_ONE_COLOR,
@@ -608,6 +611,7 @@ struct tu_device
 
    /* Draws per tu_coarse_reason while tu_force_shading_rate is active. */
    std::atomic<uint32_t> coarse_stats[TU_COARSE_COUNT];
+   std::atomic<uint32_t> coarse_app_fsr;
    std::atomic<uint64_t> coarse_stats_ns;
 };
 VK_DEFINE_HANDLE_CASTS(tu_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)

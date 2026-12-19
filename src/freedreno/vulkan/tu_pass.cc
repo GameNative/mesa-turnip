@@ -1415,10 +1415,12 @@ tu_CreateRenderPass2(VkDevice _device,
              VK_ATTACHMENT_UNUSED) {
          subpass->fsr_attachment =
             fsr_att_info->pFragmentShadingRateAttachment->attachment;
+         subpass->fsr_attachment_inherited = false;
          subpass->fsr_attachment_texel_size =
             fsr_att_info->shadingRateAttachmentTexelSize;
       } else {
          subpass->fsr_attachment = VK_ATTACHMENT_UNUSED;
+         subpass->fsr_attachment_inherited = false;
       }
    }
 
@@ -1908,11 +1910,13 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
    } else {
       subpass->fsr_attachment = VK_ATTACHMENT_UNUSED;
    }
+   subpass->fsr_attachment_inherited = false;
 
    if (info->flags & VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT) {
       resolve_subpass->fsr_attachment_texel_size =
          subpass->fsr_attachment_texel_size;
       resolve_subpass->fsr_attachment = subpass->fsr_attachment;
+      resolve_subpass->fsr_attachment_inherited = false;
 
       /* Even though content of any depth/stencil resolve attachment is
        * undefined at the start of custom resolve, we still have to be
@@ -2052,6 +2056,8 @@ tu_setup_dynamic_inheritance(struct tu_cmd_buffer *cmd_buffer,
    subpass->samples =
       custom_resolve ? VK_SAMPLE_COUNT_1_BIT : info->rasterizationSamples;
    subpass->custom_resolve = crc_info && crc_info->customResolve;
+   /* The primary's shading rate attachment is not known here. */
+   subpass->fsr_attachment_inherited = true;
 
    unsigned a = 0;
    for (unsigned i = 0; i < info->colorAttachmentCount; i++) {

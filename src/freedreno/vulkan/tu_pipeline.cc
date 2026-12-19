@@ -5352,6 +5352,40 @@ emit_draw_state(const struct vk_dynamic_graphics_state *dynamic_state,
    return !BITSET_IS_EMPTY(temp);
 }
 
+static uint32_t
+tu_fsr_combine(VkFragmentShadingRateCombinerOpKHR op, uint32_t a, uint32_t b)
+{
+   switch (op) {
+   case VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR:
+      return a;
+   case VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR:
+      return b;
+   case VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MIN_KHR:
+      return MIN2(a, b);
+   case VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MAX_KHR:
+      return MAX2(a, b);
+   case VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MUL_KHR:
+      return a * b;
+   default:
+      return a;
+   }
+}
+
+/* With no primitive rate and no attachment, both of those inputs are 1x1, so
+ * the combiners only decide between the pipeline size and 1x1.
+ */
+static bool
+tu_fsr_effective_1x1(const struct vk_fragment_shading_rate_state *fsr)
+{
+   uint32_t w = tu_fsr_combine(fsr->combiner_ops[1],
+                               tu_fsr_combine(fsr->combiner_ops[0],
+                                              fsr->fragment_size.width, 1), 1);
+   uint32_t h = tu_fsr_combine(fsr->combiner_ops[1],
+                               tu_fsr_combine(fsr->combiner_ops[0],
+                                              fsr->fragment_size.height, 1), 1);
+   return w <= 1 && h <= 1;
+}
+
 /* Coarse shading is forced on draws that test or write depth into a depth
  * attachment, which keeps it away from UI and post-processing passes, and
  * otherwise follows the per-draw shading rate rules. The gbuffer scope also
@@ -5371,15 +5405,27 @@ tu_force_coarse_shading(struct tu_cmd_buffer *cmd,
 
    const struct tu_subpass *subpass = cmd->state.subpass;
    const struct vk_depth_stencil_state *ds = &cmd->vk.dynamic_graphics_state.ds;
+   bool app_fsr = !vk_fragment_shading_rate_is_disabled(fsr);
    enum tu_coarse_reason reason = TU_COARSE_FORCED;
+   if (app_fsr) {
+      cmd->device->coarse_app_fsr.store(
+         fsr->fragment_size.width | fsr->fragment_size.height << 8 |
+         fsr->combiner_ops[0] << 16 | (uint32_t) fsr->combiner_ops[1] << 24,
+         std::memory_order_relaxed);
+   }
+   /* A secondary that inherits dynamic rendering cannot see the primary's
+    * shading rate attachment, so it is treated as absent there.
+    */
    if (cmd->state.pipeline_draw_states &
        (1u << TU_DYNAMIC_STATE_A7XX_FRAGMENT_SHADING_RATE))
       reason = TU_COARSE_BAKED;
-   else if (!subpass || subpass->fsr_attachment != VK_ATTACHMENT_UNUSED ||
-            !vk_fragment_shading_rate_is_disabled(fsr))
-      reason = TU_COARSE_APP_RATE;
+   else if (!subpass || (subpass->fsr_attachment != VK_ATTACHMENT_UNUSED &&
+                         !subpass->fsr_attachment_inherited))
+      reason = TU_COARSE_ATTACHMENT;
    else if (cmd->state.pipeline_writes_shading_rate)
-      reason = TU_COARSE_SHADER_RATE;
+      reason = TU_COARSE_PRIMITIVE_RATE;
+   else if (app_fsr && !tu_fsr_effective_1x1(fsr))
+      reason = TU_COARSE_APP_COARSE;
    else if (!subpass->depth_used)
       reason = TU_COARSE_NO_DEPTH;
    else if (!(ds->depth.test_enable || ds->depth.write_enable))
@@ -5407,8 +5453,12 @@ tu_force_coarse_shading(struct tu_cmd_buffer *cmd,
       }
    }
 
+   if (reason == TU_COARSE_FORCED && app_fsr)
+      reason = TU_COARSE_FORCED_APP_1X1;
+
    cmd->state.coarse_reason = reason;
-   return reason == TU_COARSE_FORCED ? rate : 0;
+   return (reason == TU_COARSE_FORCED ||
+           reason == TU_COARSE_FORCED_APP_1X1) ? rate : 0;
 }
 
 template <chip CHIP>

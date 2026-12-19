@@ -351,13 +351,16 @@ tu_log_coarse_stats(struct tu_device *device)
       "off",
       "forced",
       "baked_rate",
-      "app_rate",
+      "forced_app_1x1",
+      "app_rate_coarse",
+      "attachment",
+      "primitive_rate",
       "no_depth_attachment",
       "depth_test_write_off",
       "one_color_target",
       "msaa_8x",
       "no_fragment_shader",
-      "shader_rate",
+      "fs_reads_shading_rate",
       "sample_shading",
       "depth_stencil_export",
       "sample_mask_export",
@@ -378,6 +381,11 @@ tu_log_coarse_stats(struct tu_device *device)
       if (n && len < (int) sizeof(line))
          len += snprintf(line + len, sizeof(line) - len, " %s=%u", names[i], n);
    }
+   uint32_t app = device->coarse_app_fsr.exchange(0, std::memory_order_relaxed);
+   if (app && len < (int) sizeof(line))
+      len += snprintf(line + len, sizeof(line) - len,
+                      " last_app_fsr=%ux%u/ops=%u,%u", app & 0xff,
+                      (app >> 8) & 0xff, (app >> 16) & 0xff, app >> 24);
    if (len)
       mesa_logi("tu_force_shading_rate draws:%s", line);
 }
