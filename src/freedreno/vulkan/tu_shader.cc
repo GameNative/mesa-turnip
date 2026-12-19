@@ -3296,6 +3296,14 @@ tu_upload_variant(struct tu_cs *cs,
       return 0;
 
    memcpy(memory.map, variant->bin, variant->info.size);
+
+   /* The shader BO stays mapped for the shader's lifetime, so serialization
+    * and disassembly read the code from there instead of a host copy.
+    */
+   struct ir3_shader_variant *v =
+      const_cast<struct ir3_shader_variant *>(variant);
+   ralloc_free(v->bin);
+   v->bin = static_cast<uint32_t *>(memory.map);
    return memory.iova;
 }
 
@@ -3384,10 +3392,15 @@ tu_upload_shader(struct tu_device *dev,
    TU_RMV(cmd_buffer_suballoc_bo_create, dev, &shader->bo);
    tu_cs_init_suballoc(&shader->cs, dev, &shader->bo);
 
+   /* With transform feedback the binning variants are the variants
+    * themselves; each distinct variant is uploaded once.
+    */
    uint64_t iova = tu_upload_variant(&shader->cs, v);
-   uint64_t binning_iova = tu_upload_variant(&shader->cs, binning);
+   uint64_t binning_iova = binning == v ?
+      iova : tu_upload_variant(&shader->cs, binning);
    uint64_t safe_const_iova = tu_upload_variant(&shader->cs, safe_const);
-   uint64_t safe_const_binning_iova = tu_upload_variant(&shader->cs, safe_const_binning);
+   uint64_t safe_const_binning_iova = safe_const_binning == safe_const ?
+      safe_const_iova : tu_upload_variant(&shader->cs, safe_const_binning);
 
    struct tu_cs sub_cs;
    tu_cs_begin_sub_stream(&shader->cs, xs_size +
