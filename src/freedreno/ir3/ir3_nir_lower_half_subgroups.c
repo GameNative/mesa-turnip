@@ -25,8 +25,8 @@
  * - A value read from another invocation is read twice with a wave-uniform
  *   index, once per half, and selected per lane.
  * - Shuffles keep their source lane inside the half.
- * - Full reductions and scans run in an if/else on the half, so the
- *   wave-wide operation only has the invocations of one half active.
+ * - Full reductions and scans run twice over the wave, each time with the
+ *   other half's values replaced by the identity of the operation.
  *
  * Reads and shuffles are rewritten after everything else. At that point no
  * operation with subgroup-uniform results is left, so divergence analysis
@@ -186,27 +186,38 @@ num_subgroups(nir_builder *b)
    return nir_ushr_imm(b, nir_iadd_imm(b, count, HALF_SIZE - 1), 5);
 }
 
+/* Run the wave-wide operation twice at the current control flow level, once
+ * with the upper half replaced by the identity and once with the lower half
+ * replaced, and pick the result of the own half. Keeping the hardware scan
+ * loops out of lane-divergent control flow means every invocation that
+ * reaches the operation also takes part in it.
+ */
 static nir_def *
-clone_into(nir_builder *b, nir_intrinsic_instr *intr)
+per_half(nir_builder *b, nir_intrinsic_instr *intr)
 {
-   nir_intrinsic_instr *copy =
-      nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
-   if (copy->intrinsic == nir_intrinsic_reduce)
-      nir_intrinsic_set_cluster_size(copy, 0);
-   nir_builder_instr_insert(b, &copy->instr);
-   return &copy->def;
-}
+   nir_def *src = intr->src[0].ssa;
+   nir_op op = nir_intrinsic_reduction_op(intr);
+   nir_const_value ident_val = nir_alu_binop_identity(op, src->bit_size);
+   nir_const_value ident_vec[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < src->num_components; i++)
+      ident_vec[i] = ident_val;
+   nir_def *ident =
+      nir_build_imm(b, src->num_components, src->bit_size, ident_vec);
+   nir_def *upper = upper_half(b);
 
-/* Run the wave-wide operation with only one half active at a time. */
-static nir_def *
-split_by_half(nir_builder *b, nir_intrinsic_instr *intr)
-{
-   nir_push_if(b, upper_half(b));
-   nir_def *upper = clone_into(b, intr);
-   nir_push_else(b, NULL);
-   nir_def *lower = clone_into(b, intr);
-   nir_pop_if(b, NULL);
-   return nir_if_phi(b, upper, lower);
+   nir_def *res[2];
+   for (unsigned h = 0; h < 2; h++) {
+      nir_intrinsic_instr *copy =
+         nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+      if (copy->intrinsic == nir_intrinsic_reduce)
+         nir_intrinsic_set_cluster_size(copy, 0);
+      nir_def *half_src = h ? nir_bcsel(b, upper, src, ident)
+                            : nir_bcsel(b, upper, ident, src);
+      nir_builder_instr_insert(b, &copy->instr);
+      nir_src_rewrite(&copy->src[0], half_src);
+      res[h] = &copy->def;
+   }
+   return nir_bcsel(b, upper, res[1], res[0]);
 }
 
 /* Everything except reads and shuffles. Returns NULL to keep the
@@ -295,12 +306,12 @@ lower_op(nir_builder *b, nir_intrinsic_instr *intr)
       unsigned cluster_size = nir_intrinsic_cluster_size(intr);
       if (cluster_size != 0 && cluster_size < HALF_SIZE)
          return NULL;
-      return split_by_half(b, intr);
+      return per_half(b, intr);
    }
 
    case nir_intrinsic_inclusive_scan:
    case nir_intrinsic_exclusive_scan:
-      return split_by_half(b, intr);
+      return per_half(b, intr);
 
    default:
       return NULL;
