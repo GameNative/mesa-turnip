@@ -12073,6 +12073,8 @@ tu_mesh_compute_gpu_chunks(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    if (cs->status != VK_SUCCESS)
       return;
 
+   /* The skips count dwords, so every block must be in this BO. */
+   const uint32_t *start = cs->cur;
    for (uint32_t k = 0; k < n; k++) {
       tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
       tu_cs_emit_qw(cs, d->control + TU_MESH_COMPUTE_CB_FLAG * 4);
@@ -12081,6 +12083,11 @@ tu_mesh_compute_gpu_chunks(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
       tu_cs_emit(cs, 4 * entries + (n - 1 - k) * block);
       for (uint32_t e = first_entry; e < chunk_cs->entry_count; e++)
          tu_cs_emit_ib(cs, &chunk_cs->entries[e]);
+   }
+   if (cs->status == VK_SUCCESS &&
+       (start < cs->start || cs->cur != start + n * block)) {
+      mesa_loge("turnip: compute mesh chunks were not recorded contiguously");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
    }
 }
 
