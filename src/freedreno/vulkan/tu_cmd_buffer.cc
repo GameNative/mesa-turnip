@@ -11687,6 +11687,21 @@ tu_mesh_compute_arena(struct tu_cmd_buffer *cmd,
    return true;
 }
 
+/* Waits for everything before it and makes its memory writes visible to
+ * the shaders and the CP.
+ */
+template <chip CHIP>
+static void
+tu_mesh_compute_barrier(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   tu_cs_emit_wfi(cs);
+   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_CLEAN);
+   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+   tu_cs_emit_wfi(cs);
+   tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+}
+
 /* Prepares the memory and the graphics state of a call. */
 template <chip CHIP>
 static bool
@@ -11774,11 +11789,15 @@ tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
    tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, vs_params);
 
-   /* What the setup and advance passes read besides their params. */
+   /* What the setup and advance passes read besides their params, once
+    * the earlier work on the arena is done.
+    */
+   tu_mesh_compute_barrier<CHIP>(cmd, cs);
    tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
    tu_cs_emit_qw(cs, d->control + TU_MESH_COMPUTE_CB_CHUNK * 4);
    tu_cs_emit(cs, d->chunk);
    tu_cs_emit(cs, d->verts_per_wg);
+   tu_mesh_compute_barrier<CHIP>(cmd, cs);
 
    return true;
 }
@@ -11803,21 +11822,6 @@ tu_mesh_compute_draw_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
 
    trace_end_draw(&cmd->rp_trace, cs);
-}
-
-/* Waits for everything before it and makes its memory writes visible to
- * the shaders and the CP.
- */
-template <chip CHIP>
-static void
-tu_mesh_compute_barrier(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
-{
-   tu_cs_emit_wfi(cs);
-   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_CLEAN);
-   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
-   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
-   tu_cs_emit_wfi(cs);
-   tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
 }
 
 /* One compute pass reading the graphics descriptors. params go to the first
@@ -12117,7 +12121,6 @@ tu_mesh_compute_draw_direct(struct tu_cmd_buffer *cmd, uint32_t x, uint32_t y,
                                             MIN2(total, chunk)))
          return;
 
-      tu_mesh_compute_barrier<CHIP>(cmd, cs);
       tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 6);
       tu_cs_emit_qw(cs, d.draws);
       tu_cs_emit(cs, x);
@@ -12165,7 +12168,6 @@ tu_mesh_compute_draw_direct(struct tu_cmd_buffer *cmd, uint32_t x, uint32_t y,
    grid.map[2] = z;
    grid.map[3] = 0;
 
-   tu_mesh_compute_barrier<CHIP>(cmd, cs);
    tu_mesh_compute_setup_pass<CHIP>(cmd, cs, &d, TU_MESH_COMPUTE_SETUP_DRAWS_TASK,
                                     grid.iova, 0, 0);
    tu_mesh_compute_task_pass<CHIP>(cmd, cs, &d);
@@ -12198,7 +12200,6 @@ tu_mesh_compute_draw_indirect(struct tu_cmd_buffer *cmd, uint64_t iova,
                                          tu_mesh_compute_chunk_size(l)))
       return;
 
-   tu_mesh_compute_barrier<CHIP>(cmd, cs);
    if (d.task) {
       tu_mesh_compute_setup_pass<CHIP>(cmd, cs, &d,
                                        TU_MESH_COMPUTE_SETUP_DRAWS_TASK,

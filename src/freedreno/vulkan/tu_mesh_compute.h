@@ -78,8 +78,12 @@
  * which every shader of the path keeps free; the TU_MESH_COMPUTE_* defines
  * below give their dwords.
  *
- * The arena is per command buffer, so concurrent submissions do not share
- * it, and is reused by every mesh draw of the command buffer.
+ * The arena belongs to the command buffer and is reused by all its mesh
+ * calls, also when the command buffer is pending more than once
+ * (simultaneous use). The device has a single queue that runs command
+ * buffers (an emulated second graphics queue submits to it too), so
+ * executions never overlap, and every call starts with a wait for idle and
+ * rewrites everything it reads in the arena.
  */
 
 #ifndef TU_MESH_COMPUTE_H
