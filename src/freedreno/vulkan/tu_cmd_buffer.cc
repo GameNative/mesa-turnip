@@ -11812,21 +11812,25 @@ tu_mesh_compute_dispatch(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
       tu6_emit_dynamic_offset(cs, v, shader, cmd->state.program);
    }
 
-   unsigned units = MIN2(DIV_ROUND_UP(param_dwords, 4), v->constlen);
-   if (units) {
-      tu_cs_emit_pkt7(cs, CP_LOAD_STATE6_FRAG, 3 + 4 * units);
-      tu_cs_emit(cs, CP_LOAD_STATE6_0_DST_OFF(0) |
-                     CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
-                     CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
-                     CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER) |
-                     CP_LOAD_STATE6_0_NUM_UNIT(units));
-      tu_cs_emit(cs, 0);
-      tu_cs_emit(cs, 0);
-      for (unsigned i = 0; i < 4 * units; i++)
-         tu_cs_emit(cs, i < param_dwords ? params[i] : 0);
-   }
-
+   /* The driver params of an indirect dispatch may need events, and the
+    * dispatch then runs with the constants of the other register context.
+    * The params are loaded after them so that no event comes between the
+    * load and the dispatch.
+    */
    tu_emit_compute_driver_params<CHIP>(cmd, cs, v, info);
+
+   assert(DIV_ROUND_UP(param_dwords, 4) <= TU_MESH_COMPUTE_CONST_VEC4);
+   const unsigned units = TU_MESH_COMPUTE_CONST_VEC4;
+   tu_cs_emit_pkt7(cs, CP_LOAD_STATE6_FRAG, 3 + 4 * units);
+   tu_cs_emit(cs, CP_LOAD_STATE6_0_DST_OFF(0) |
+                  CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+                  CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
+                  CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER) |
+                  CP_LOAD_STATE6_0_NUM_UNIT(units));
+   tu_cs_emit(cs, 0);
+   tu_cs_emit(cs, 0);
+   for (unsigned i = 0; i < 4 * units; i++)
+      tu_cs_emit(cs, i < param_dwords ? params[i] : 0);
 
    if (descriptors->max_sets_bound > 0) {
       tu_cs_emit_pkt4(cs, __SP_CS_BINDLESS_BASE_DESCRIPTOR<CHIP>(0, {}).reg,
