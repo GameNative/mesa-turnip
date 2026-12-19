@@ -186,6 +186,11 @@ enum ir3_wavesize_option {
    IR3_SINGLE_ONLY,
    IR3_SINGLE_OR_DOUBLE,
    IR3_DOUBLE_ONLY,
+   /* API subgroups are half of a single-size wave. Only valid as the API
+    * wavesize, with a single-only real wavesize. ir3_nir_lower_half_subgroups()
+    * turns such a shader into a single-only one.
+    */
+   IR3_HALF_OF_SINGLE,
 };
 
 /**

@@ -1398,6 +1398,10 @@ ir3_shader_get_subgroup_size(const struct ir3_compiler *compiler,
 {
    switch (options->api_wavesize) {
    case IR3_SINGLE_ONLY:
+   case IR3_HALF_OF_SINGLE:
+      /* Half-wave subgroups are lowered to single-size wave operations
+       * before this is used.
+       */
       *subgroup_size = *max_subgroup_size = compiler->info->threadsize_base;
       break;
    case IR3_DOUBLE_ONLY:
