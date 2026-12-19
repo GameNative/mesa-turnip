@@ -902,6 +902,13 @@ tu_lrz_tiling_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
       tu6_write_lrz_cntl<CHIP>(cmd, cs, {.enable = false});
    }
 
+   /* Without an LRZ image the pass never programmed an LRZ buffer and every
+    * draw had LRZ disabled, so there is nothing of this pass to flush. Each
+    * earlier LRZ writer flushes its own work.
+    */
+   if (!cmd->state.lrz.image_view && TU_DEBUG(LRZ_PASS_SKIP))
+      return;
+
    /* If we haven't disabled LRZ during renderpass, we need to disable it here
     * for next renderpass to not use invalid LRZ values.
     */

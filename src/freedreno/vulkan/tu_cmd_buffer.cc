@@ -3786,9 +3786,11 @@ tu6_sysmem_render_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_lrz_sysmem_end<CHIP>(cmd, cs);
 
    /* Clear the resource list for any LRZ resources we emitted at the
-    * beginning.
+    * beginning. Only LRZ adds entries inside a pass, so a pass without an LRZ
+    * image has none.
     */
-   if (CHIP >= A7XX) {
+   if (CHIP >= A7XX &&
+       (cmd->state.lrz.image_view || !TU_DEBUG(LRZ_PASS_SKIP))) {
       tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 4);
       tu_cs_emit(cs, CP_EVENT_WRITE7_0_EVENT(DUMMY_EVENT) |
                      CP_EVENT_WRITE7_0_CLEAR_RENDER_RESOURCE |
