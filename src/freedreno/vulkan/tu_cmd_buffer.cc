@@ -11754,6 +11754,9 @@ template <chip CHIP>
 static void
 tu_mesh_compute_draw_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
+   /* Chunks that did not run did not switch back. */
+   tu_set_render_mode<CHIP>(cs, {RM6_DIRECT_RENDER});
+
    tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
    tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + TU_DYNAMIC_STATE_VERTEX_INPUT,
                          cmd->state.dynamic_state[TU_DYNAMIC_STATE_VERTEX_INPUT]);
