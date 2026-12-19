@@ -8656,6 +8656,10 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
       struct tu_descriptor_state *descriptors =
          tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
       for (uint32_t type = MESA_SHADER_VERTEX; type <= MESA_SHADER_MESH; type++) {
+         if ((type == MESA_SHADER_TASK || type == MESA_SHADER_MESH) &&
+             cmd->state.shaders[type] &&
+             cmd->state.shaders[type]->mesh_compute_stage)
+            continue;
          const struct tu_program_descriptor_linkage *link =
             &cmd->state.program->link[type];
          tu6_emit_per_stage_push_consts(&cs, &link->tu_const_state,
