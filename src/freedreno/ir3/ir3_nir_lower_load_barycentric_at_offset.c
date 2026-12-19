@@ -162,6 +162,9 @@ ir3_nir_lower_barycentric_coord_instr(nir_builder *b, nir_instr *instr,
    case nir_intrinsic_load_barycentric_coord_sample:
       ij = nir_load_barycentric_sample(b, 32, .interp_mode = interp_mode);
       break;
+   case nir_intrinsic_load_barycentric_coord_ir3:
+      ij = intr->src[0].ssa;
+      break;
    default:
       UNREACHABLE("not a coordinate load");
    }
@@ -183,6 +186,7 @@ ir3_nir_lower_barycentric_coord_filter(const nir_instr *instr, const void *data)
    case nir_intrinsic_load_barycentric_coord_pixel:
    case nir_intrinsic_load_barycentric_coord_centroid:
    case nir_intrinsic_load_barycentric_coord_sample:
+   case nir_intrinsic_load_barycentric_coord_ir3:
       return true;
    default:
       return false;
@@ -216,9 +220,7 @@ ir3_nir_lower_barycentric_coord(nir_shader *shader)
  *
  * The pair the interpolator takes is (w1, w2) -- it forms
  * (1 - i - j) * v0 + i * v1 + j * v2 -- so the three corners are (0, 0),
- * (1, 0) and (0, 1).  This is the same materialisation the vendor driver
- * does: its create_frag_barycentric_coord builds the coordinate pair out of
- * the immediates 1.0f and 0.0f for exactly this purpose.
+ * (1, 0) and (0, 1).
  *
  * Each per-vertex load therefore becomes up to three ordinary interpolated
  * loads, one per corner, plus a select on the vertex index.  A constant

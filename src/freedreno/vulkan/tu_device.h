@@ -199,7 +199,11 @@ struct tu_physical_device
       bool shuffle_uniform_probe : 1;
       bool sanitize_cube_coords : 1;
       bool hw_vs_draw_params : 1;
-      uint32_t padding : 24;
+      /* Barycentric coordinates and per-vertex inputs are computed in the
+       * shader instead of read from the hardware.
+       */
+      bool bary_sw : 1;
+      uint32_t padding : 23;
    } compiler_options;
 
    struct {

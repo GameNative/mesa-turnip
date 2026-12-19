@@ -81,6 +81,32 @@ tu_device_get_build_id(blake3_hasher *ctx)
 #endif
 }
 
+enum tu_bary_mode {
+   TU_BARY_OFF,
+   TU_BARY_HW,
+   TU_BARY_SW,
+};
+
+/* A8XX reads barycentric coordinates and per-vertex inputs from the
+ * hardware. Older GPUs compute them in the shader, which is opt-in.
+ */
+static enum tu_bary_mode
+tu_fragment_shader_barycentric_mode(const struct tu_physical_device *device)
+{
+   const char *opt = device->instance->drirc.misc.fragment_shader_barycentric;
+   bool force = TU_DEBUG_START(BARYCENTRIC);
+
+   if (opt && !strcmp(opt, "false") && !force)
+      return TU_BARY_OFF;
+   if (opt && !strcmp(opt, "software"))
+      return TU_BARY_SW;
+   if (device->info->chip >= 8)
+      return TU_BARY_HW;
+   if (force || (opt && !strcmp(opt, "true")))
+      return TU_BARY_SW;
+   return TU_BARY_OFF;
+}
+
 static void
 tu_physical_device_compiler_options_init(struct tu_physical_device *device,
                                          struct tu_instance *instance)
@@ -116,6 +142,8 @@ tu_physical_device_compiler_options_init(struct tu_physical_device *device,
       instance->drirc.misc.sanitize_cube_coords;
    device->compiler_options.hw_vs_draw_params =
       device->info->props.has_hw_vs_draw_params;
+   device->compiler_options.bary_sw =
+      tu_fragment_shader_barycentric_mode(device) == TU_BARY_SW;
 }
 
 static int
@@ -292,9 +320,7 @@ tu_has_fragment_shader_interlock(const struct tu_physical_device *device)
 static bool
 tu_has_fragment_shader_barycentric(const struct tu_physical_device *device)
 {
-   return device->info->chip >= 8 &&
-          (device->instance->drirc.misc.fragment_shader_barycentric ||
-           TU_DEBUG_START(BARYCENTRIC));
+   return tu_fragment_shader_barycentric_mode(device) != TU_BARY_OFF;
 }
 
 /* Device-generated commands are experimental and only wired up for a8xx. */
@@ -3420,6 +3446,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
             physical_device->compiler_options.shuffle_uniform_probe,
          .sanitize_cube_coords =
             physical_device->compiler_options.sanitize_cube_coords,
+         .bary_sw = physical_device->compiler_options.bary_sw,
       };
       device->compiler = ir3_compiler_create(
          NULL, &physical_device->dev_id, physical_device->info, &ir3_options);

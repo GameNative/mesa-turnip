@@ -250,7 +250,8 @@ tu_spirv_to_nir(struct tu_device *dev,
     * gl_Position[] per-vertex still gets a clean VK_ERROR_FEATURE_NOT_PRESENT
     * instead of a wrong value or a compile failure.
     */
-   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       dev->physical_device->compiler_options.bary_sw) {
       bool per_vertex_builtin = false;
 
       nir_foreach_variable_in_shader(var, nir) {
@@ -261,7 +262,6 @@ tu_spirv_to_nir(struct tu_device *dev,
       if (per_vertex_builtin) {
          mesa_loge("tu: per-vertex (PerVertexKHR) access to a builtin "
                    "fragment input is not supported by this driver");
-         *fail_result = VK_ERROR_FEATURE_NOT_PRESENT;
          ralloc_free(nir);
          return NULL;
       }

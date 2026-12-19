@@ -69,6 +69,11 @@ struct ir3_compiler_options {
     * A8XX, see ir3_nir_sanitize_cube_coords().
     */
    bool sanitize_cube_coords;
+
+   /* Compute barycentric coordinates and per-vertex inputs in the shader
+    * from interpolated values instead of reading them from the hardware.
+    */
+   bool bary_sw;
 };
 
 struct ir3_compiler {
