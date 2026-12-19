@@ -2605,12 +2605,16 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       (builder->device->vk.enabled_features.fragmentShaderBarycentric ||
        builder->device->vk.enabled_features.meshShader);
 
+   /* A library with all shader stages hands its compiled shaders to the
+    * pipelines that link it, so its NIR could never be used.
+    */
    bool retain_nir =
-      (builder->create_flags &
-       VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT) ||
-      (link_fs_primitive_key && !pipeline_contains_all_shader_state(pipeline) &&
-       (builder->active_stages &
-        (VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_MESH_BIT_EXT)));
+      !pipeline_contains_all_shader_state(pipeline) &&
+      ((builder->create_flags &
+        VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT) ||
+       (link_fs_primitive_key &&
+        (builder->active_stages &
+         (VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_MESH_BIT_EXT))));
 
    int64_t pipeline_start = os_time_get_nano();
 
