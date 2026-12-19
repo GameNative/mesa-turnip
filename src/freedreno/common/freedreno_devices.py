@@ -833,10 +833,15 @@ a7xx_gen1 = GPUProps(
         max_desc_prefetches_binning_vs = 16,
         enable_tp_ubwc_flag_hint = True,
         reading_shading_rate_requires_smask_quirk = True,
+        non_fs_descriptor_prefetch_quirk = True,
+        alias_tex_no_gpr_reuse_quirk = True,
+        QCTDD07073560 = True,
         QCTDD07824087 = True,
         QCTDD08049535 = True,
         QCTDD08407086 = True,
         QCTDD08517960 = True,
+        has_early_preamble = False,
+        has_scalar_predicates = False,
     )
 
 a7xx_gen2 = GPUProps(
@@ -1433,6 +1438,7 @@ add_gpus([
 
 a8xx_base = GPUProps(
         has_dp2acc = False,
+        prim_alloc_threshold = 0xf,
         reg_size_vec4 = 96,
         supports_double_threadsize = False,
         has_dual_wave_dispatch = True,
@@ -1444,6 +1450,12 @@ a8xx_base = GPUProps(
         QCTDD10204462 = False,
         QCTDD10497382 = False,
         QCTDD11147232 = False,
+
+        multi_subpass_msaa_no_input_requires_sysmem = True,
+        msaa_input_d32s8_requires_gmem = True,
+        msaa_8x_requires_sysmem = True,
+
+        fdm_requires_full_density = True,
     )
 
 # For a8xx, the chicken bit and most other non-ctx reg
@@ -1465,6 +1477,7 @@ a8xx_base_raw_magic_regs = [
         [A6XXRegs.REG_A6XX_RB_UNKNOWN_881D,   0x00000000],
         [A6XXRegs.REG_A6XX_RB_UNKNOWN_881E,   0x00000000],
         [A6XXRegs.REG_A7XX_RB_LRZ_CNTL2,      0x00000000],
+        [A6XXRegs.REG_A8XX_RB_RESOLVE_CR_CNTL, 0x00000001],
         [A6XXRegs.REG_A8XX_RB_RESOLVE_CNTL_5, 0x00000001],
 
         [A6XXRegs.REG_A7XX_SP_UNKNOWN_AB01,   0x00000000],
@@ -1476,6 +1489,15 @@ a8xx_base_raw_magic_regs = [
 
         [A6XXRegs.REG_A8XX_PC_UNKNOWN_980B, 0x00800280],
         [A6XXRegs.REG_A8XX_PC_MODE_CNTL,    0x00003f00],
+    ]
+
+a8xx_rb_fdm_raw_magic_regs = a8xx_base_raw_magic_regs + [
+        [A6XXRegs.REG_A8XX_RB_BIN_FOVEAT_XY_FDM_OFFSET + 0, 0x00000000],
+        [A6XXRegs.REG_A8XX_RB_BIN_FOVEAT_XY_FDM_OFFSET + 1, 0x00000000],
+        [A6XXRegs.REG_A8XX_RB_BIN_FOVEAT_XY_FDM_OFFSET + 2, 0x00000000],
+        [A6XXRegs.REG_A8XX_RB_BIN_FOVEAT_XY_FDM_OFFSET + 3, 0x00000000],
+        [A6XXRegs.REG_A8XX_RB_BIN_FOVEAT_XY_FDM_OFFSET + 4, 0x00000000],
+        [A6XXRegs.REG_A8XX_RB_BIN_FOVEAT_XY_FDM_OFFSET + 5, 0x00000000],
     ]
 
 a8xx_gen1 = GPUProps(
@@ -1590,7 +1612,7 @@ add_gpus([
     ], A6xxGPUInfo(
         CHIP.A8XX,
         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1, a8xx_vpc_cache_lg,
-         GPUProps(QCTDD11454083 = True)],
+         GPUProps(QCTDD11454083 = True, has_indexed_draw_split_quirk = True)],
         gmem_size = 12 * 1024 * 1024,
         num_ccu = 6,
         num_slices = 3,
@@ -1608,11 +1630,14 @@ add_gpus([
 add_gpus([
         GPUId(chip_id=0xffff44030a20, name="Adreno (TM) 829"),
         GPUId(chip_id=0x44030a20, name="Adreno (TM) 829"), # KGSL
+        GPUId(chip_id=0xffff44030a00, name="Adreno (TM) 829"),
+        GPUId(chip_id=0x44030a00, name="Adreno (TM) 829"), # KGSL
     ], A6xxGPUInfo(
         CHIP.A8XX,
         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2, a8xx_vpc_cache_med,
          GPUProps(
             shading_rate_matches_vk = True,  # TODO confirm this
+            disable_gmem = True,
          )],
         gmem_size = 2432 * 1024,
         num_ccu = 4,
@@ -1731,6 +1756,60 @@ add_gpus([
         wave_granularity = 2,
         fibers_per_sp = 64 * 2 * 32,
         raw_magic_regs = a8xx_base_raw_magic_regs,
+    ))
+
+add_gpus([
+        GPUId(chip_id=0xffff44041430, name="Adreno (TM) 845"),
+    ], A6xxGPUInfo(
+        CHIP.A8XX,
+        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2, a8xx_vpc_cache_lg,
+         GPUProps(
+             shading_rate_matches_vk = True,
+             has_cat4_rpt_quirk = True,
+         )],
+        num_ccu = 6,
+        num_slices = 3,
+        tile_align_w = 96,
+        tile_align_h = 32,
+        tile_max_w = 16416,
+        tile_max_h = 16384,
+        num_vsc_pipes = 32,
+        cs_shared_mem_size = 32 * 1024,
+        wave_granularity = 2,
+        fibers_per_sp = 128 * 2 * 16,
+        raw_magic_regs = a8xx_rb_fdm_raw_magic_regs,
+    ))
+
+# Adreno 850 is the 840 configuration with a different PC_UNKNOWN_980B
+# value.
+a850_raw_magic_regs = [
+        [r[0], 0x00c00280] if r[0] == A6XXRegs.REG_A8XX_PC_UNKNOWN_980B else r
+        for r in a8xx_base_raw_magic_regs
+    ]
+
+add_gpus([
+        GPUId(chip_id=0xffff44051431, name="Adreno (TM) 850"),
+        GPUId(chip_id=0xffff440514ff, name="Adreno (TM) 850"),
+    ], A6xxGPUInfo(
+        CHIP.A8XX,
+        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2, a8xx_vpc_cache_lg,
+         GPUProps(shading_rate_matches_vk = True,
+                  tpl1_mode_cntl_unk16 = True,
+                  has_array_index_rounding = True,
+                  has_native_64b_image_umax = True,
+                  has_cat4_rpt_quirk = True,
+                  has_hw_vs_draw_params = True)],
+        num_ccu = 6,
+        num_slices = 3,
+        tile_align_w = 96,
+        tile_align_h = 32,
+        tile_max_w = 16416,
+        tile_max_h = 16384,
+        num_vsc_pipes = 32,
+        cs_shared_mem_size = 32 * 1024,
+        wave_granularity = 2,
+        fibers_per_sp = 64 * 2 * 32,
+        raw_magic_regs = a850_raw_magic_regs,
     ))
 
 if __name__ == "__main__":

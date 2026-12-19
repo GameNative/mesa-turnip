@@ -187,6 +187,7 @@ tu_cs_add_bo(struct tu_cs *cs, uint32_t size)
                      static_cast<enum tu_bo_alloc_flags>(COND(!cs->writeable,
                                                    TU_BO_ALLOC_GPU_READ_ONLY) |
                                               TU_BO_ALLOC_ALLOW_DUMP |
+                                              TU_BO_ALLOC_CMDSTREAM |
                                               COND(cs->ib1, tu_bo_ib1_flags(cs->device))),
                      cs->name);
    if (result != VK_SUCCESS) {

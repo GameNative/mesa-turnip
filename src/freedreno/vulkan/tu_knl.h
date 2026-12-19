@@ -30,6 +30,8 @@ enum tu_bo_alloc_flags {
    TU_BO_ALLOC_SHAREABLE = 1 << 5,
    TU_BO_ALLOC_IMPLICIT_SYNC = 1 << 6,
    TU_BO_ALLOC_NO_32B_ROLLOVER = 1 << 7,
+   /* May hold command streams or draw states that the CP fetches. */
+   TU_BO_ALLOC_CMDSTREAM = 1 << 8,
 };
 
 enum tu_mem_sync_op {
@@ -57,12 +59,19 @@ struct tu_bo {
     * export file descriptor.
     */
    int shared_fd;
+
+   /* Id of the virtual BO the CP fetches this BO through, or 0. When set,
+    * iova is the address of the alias.
+    */
+   uint32_t kgsl_alias_id;
 #endif
 
    bool implicit_sync : 1;
    bool never_unmap : 1;
    bool cached_non_coherent : 1;
    bool lazy : 1;
+   /* Imported application memory: the CPU mapping belongs to the app. */
+   bool host_ptr : 1;
 
    bool dump;
 
@@ -154,6 +163,11 @@ struct tu_knl {
                               uint64_t size, uint64_t align,
                               enum tu_bo_alloc_flags flags, int prime_fd);
    int (*bo_export_dmabuf)(struct tu_device *dev, struct tu_bo *bo);
+   /* Optional. Imports page-aligned application memory for
+    * VK_EXT_external_memory_host.
+    */
+   VkResult (*bo_init_host_ptr)(struct tu_device *dev, struct tu_bo **out_bo,
+                                uint64_t size, void *host_ptr);
    VkResult (*bo_alloc_lazy)(struct tu_device *dev, struct tu_bo *bo);
    VkResult (*bo_map)(struct tu_device *dev, struct tu_bo *bo, void *placed_addr);
    void (*bo_allow_dump)(struct tu_device *dev, struct tu_bo *bo);
@@ -243,6 +257,12 @@ tu_bo_init_dmabuf(struct tu_device *dev,
 
 int
 tu_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo);
+
+VkResult
+tu_bo_init_host_ptr(struct tu_device *dev,
+                    struct tu_bo **bo,
+                    uint64_t size,
+                    void *host_ptr);
 
 void
 tu_bo_finish(struct tu_device *dev, struct tu_bo *bo);

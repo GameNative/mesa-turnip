@@ -27,6 +27,10 @@
 #include <vulkan/vulkan_core.h>
 #include "vk_object.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 enum mesa_vk_dgc_types {
    MESA_VK_DGC_IES,
    MESA_VK_DGC_PC,
@@ -105,5 +109,9 @@ void
 vk_indirect_command_layout_destroy(struct vk_device *device,
                                    const VkAllocationCallbacks *pAllocator,
                                    struct vk_indirect_command_layout *elayout);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* VK_DEVICE_GENERATED_COMMANDS_H */

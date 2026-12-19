@@ -99,6 +99,13 @@ lower_driver_param_to_ubo(nir_builder *b, nir_intrinsic_instr *intr, void *in)
          return false;
       }
 
+      /* Workgroup count is loaded via a constant provided by the AQE on
+       * mesh/task shaders:
+       */
+      if ((v->type == MESA_SHADER_MESH || v->type == MESA_SHADER_TASK) &&
+          intr->intrinsic == nir_intrinsic_load_num_workgroups)
+         return false;
+
       result = load_driver_params_ubo(b, v, components, param_info.offset);
    }
    }

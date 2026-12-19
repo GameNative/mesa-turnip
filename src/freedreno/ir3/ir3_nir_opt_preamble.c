@@ -296,7 +296,7 @@ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
       return false;
 
    nir_opt_preamble_options options = {
-      .drawid_uniform = true,
+      .drawid_uniform = !v->compiler->info->props.has_hw_vs_draw_params,
       .subgroup_size_uniform = true,
       .load_workgroup_size_allowed = true,
       .def_size = def_size,

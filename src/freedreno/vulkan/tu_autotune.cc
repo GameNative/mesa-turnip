@@ -1861,6 +1861,19 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
    if (pass->has_msrtss)
       return forced("Uses MSRTSS", render_mode::GMEM);
 
+   /* With the A8XX MSAA render mode rules, a single-subpass render pass with
+    * an MSAA attachment always goes to GMEM, whether or not the autotuner is
+    * enabled.
+    */
+   if (cmd_buffer->device->physical_device->info->chip >= 8 &&
+       cmd_buffer->device->instance->drirc.misc.a8xx_msaa_render_modes &&
+       pass->subpass_count == 1) {
+      for (uint32_t i = 0; i < pass->attachment_count; i++) {
+         if (pass->attachments[i].samples > VK_SAMPLE_COUNT_1_BIT)
+            return forced("Single-subpass MSAA render pass on A8xx", render_mode::GMEM);
+      }
+   }
+
    /* SYSMEM is always a safe default mode when we can't fully engage the autotuner. From testing, we know that for an
     * incorrect decision towards SYSMEM tends to be far less impactful than an incorrect decision towards GMEM, which
     * can cause significant performance issues.

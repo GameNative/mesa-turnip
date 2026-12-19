@@ -902,6 +902,13 @@ tu_lrz_tiling_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
       tu6_write_lrz_cntl<CHIP>(cmd, cs, {.enable = false});
    }
 
+   /* Without an LRZ image the pass never programmed an LRZ buffer and every
+    * draw had LRZ disabled, so there is nothing of this pass to flush. Each
+    * earlier LRZ writer flushes its own work.
+    */
+   if (!cmd->state.lrz.image_view && TU_DEBUG(LRZ_PASS_SKIP))
+      return;
+
    /* If we haven't disabled LRZ during renderpass, we need to disable it here
     * for next renderpass to not use invalid LRZ values.
     */
@@ -1209,7 +1216,7 @@ tu_has_potential_stencil_feedback_loop(struct tu_cmd_buffer *cmd, const struct t
       return false;
 
    unsigned stencil_idx = stencil_att == MESA_VK_ATTACHMENT_NO_INDEX ? 0 : stencil_att + TU_DYN_INPUT_ATT_OFFSET;
-   return fs->fs.dynamic_input_attachments_used & (1u << stencil_idx);
+   return tu_dynamic_input_attachment_feedback_aspects(cmd, fs, stencil_idx) & VK_IMAGE_ASPECT_STENCIL_BIT;
 }
 
 static void

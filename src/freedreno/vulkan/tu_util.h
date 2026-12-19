@@ -60,6 +60,7 @@ enum tu_debug_flags : uint64_t
    TU_DEBUG_BOS                      = BITFIELD64_BIT(20),
    TU_DEBUG_3D_LOAD                  = BITFIELD64_BIT(21),
    TU_DEBUG_FDM                      = BITFIELD64_BIT(22),
+   TU_DEBUG_CONST_REUSE              = BITFIELD64_BIT(23),
    TU_DEBUG_RD                       = BITFIELD64_BIT(24),
    TU_DEBUG_HIPRIO                   = BITFIELD64_BIT(25),
    TU_DEBUG_NO_CONCURRENT_RESOLVES   = BITFIELD64_BIT(26),
@@ -75,6 +76,29 @@ enum tu_debug_flags : uint64_t
    TU_DEBUG_FORCE_CONCURRENT_BINNING = BITFIELD64_BIT(36),
    TU_DEBUG_COMPUTE_ROUND_ROBIN      = BITFIELD64_BIT(37),
    TU_DEBUG_GMEM_WARMUP              = BITFIELD64_BIT(38),
+   TU_DEBUG_NO_TIMELINE_SYNC         = BITFIELD64_BIT(39),
+   TU_DEBUG_NO_IB_ALIAS              = BITFIELD64_BIT(40),
+   TU_DEBUG_TILING_CACHE             = BITFIELD64_BIT(41),
+   TU_DEBUG_DGC                      = BITFIELD64_BIT(44),
+   TU_DEBUG_TIMELINE_SYNC            = BITFIELD64_BIT(45),
+   TU_DEBUG_IB_ALIAS                 = BITFIELD64_BIT(46),
+   TU_DEBUG_SPARSE_PLACEHOLDER       = BITFIELD64_BIT(47),
+   TU_DEBUG_NO_MUTABLE_UBWC          = BITFIELD64_BIT(48),
+   TU_DEBUG_MESH                     = BITFIELD64_BIT(49),
+   TU_DEBUG_COOPMAT                  = BITFIELD64_BIT(50),
+   TU_DEBUG_INTERLOCK                = BITFIELD64_BIT(51),
+   TU_DEBUG_BARYCENTRIC              = BITFIELD64_BIT(52),
+   TU_DEBUG_MUTABLE_UBWC_ALL         = BITFIELD64_BIT(53),
+   TU_DEBUG_DS_RESOLVE               = BITFIELD64_BIT(54),
+   TU_DEBUG_COPY_INDIRECT            = BITFIELD64_BIT(55),
+   TU_DEBUG_MAINT10                  = BITFIELD64_BIT(56),
+   TU_DEBUG_COMPUTE_MESH             = BITFIELD64_BIT(57),
+   TU_DEBUG_MESH_DUMP                = BITFIELD64_BIT(58),
+   TU_DEBUG_RESOLVE_SKIP             = BITFIELD64_BIT(59),
+   TU_DEBUG_PUSH_CONST_DEDUP         = BITFIELD64_BIT(60),
+   TU_DEBUG_QUERY_SLEEP              = BITFIELD64_BIT(61),
+   TU_DEBUG_LRZ_PASS_SKIP            = BITFIELD64_BIT(62),
+   TU_DEBUG_RESOLVE_GROUP_GMEM       = BITFIELD64_BIT(63),
 };
 
 struct tu_env {
@@ -165,7 +189,8 @@ tu_msaa_samples(uint32_t samples)
 static inline uint32_t
 tu6_stage2opcode(mesa_shader_stage stage)
 {
-   if (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_COMPUTE)
+   if (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_MESH ||
+       stage == MESA_SHADER_TASK)
       return CP_LOAD_STATE6_FRAG;
    return CP_LOAD_STATE6_GEOM;
 }
@@ -179,6 +204,8 @@ tu6_stage2texsb(mesa_shader_stage stage)
 static inline enum a6xx_state_block
 tu6_stage2shadersb(mesa_shader_stage stage)
 {
+   if (stage == MESA_SHADER_MESH || stage == MESA_SHADER_TASK)
+      return SB6_CS_SHADER;
    return (enum a6xx_state_block) (SB6_VS_SHADER + stage);
 }
 

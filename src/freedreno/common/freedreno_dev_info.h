@@ -585,6 +585,19 @@ struct fd_dev_info {
        */
       bool has_fsr_attachment_tile_mode;
 
+      /* On a7xx gen1 a dummy prefetch sam in a non-fragment shader preamble
+       * may cause GPU faults. The blob doesn't emit any descriptor prefetches
+       * outside of FS.
+       */
+      bool non_fs_descriptor_prefetch_quirk;
+
+      /* On a7xx gen1 alias.tex gives wrong results when the alias registers
+       * are GPRs that the shader also uses, as happens when an alias group
+       * reuses the GPRs of some of its sources. The blob only uses r40+ for
+       * alias registers there.
+       */
+      bool alias_tex_no_gpr_reuse_quirk;
+
       /* Whether SUBPASS_FENCE can be used as a lighter-weight GMEM-only
        * UCHE invalidate and slice-local wait for by-region barriers.
        */
@@ -593,11 +606,65 @@ struct fd_dev_info {
       /* On a750+ SUBPASS_FENCE also implicitly does CCU_RESOLVE_CLEAN */
       bool subpass_fence_cleans_resolve;
 
+      /* Long indexed triangle-list draws can hang Adreno 830. */
+      bool has_indexed_draw_split_quirk;
+
       /* Whether SP_PS_CNTL_1.WAVE_PAIR_MODE can dispatch FS wave pairs two
        * at a time (A8XX_WAVE_PAIR_ENABLE). The two pairs get registers
        * together.
        */
       bool has_fs_wave_pair_mode;
+
+      /* A render pass with more than one subpass, an MSAA attachment and no
+       * input attachments must be rendered in sysmem.
+       */
+      bool multi_subpass_msaa_no_input_requires_sysmem;
+
+      /* A render pass with input attachments and an MSAA D32_SFLOAT_S8_UINT
+       * attachment must be rendered in GMEM.
+       */
+      bool msaa_input_d32s8_requires_gmem;
+
+      /* A render pass with an 8x MSAA depth/stencil or non-integer color
+       * attachment must be rendered in sysmem.
+       */
+      bool msaa_8x_requires_sysmem;
+
+      /* Program TPL1_MODE_CNTL to round array coordinates to the nearest
+       * integer in the texture unit (ARRAYCOORDROUNDMODE = ROUND_FLOAT_TO_INT,
+       * plus bit 16, which is set together with it).
+       */
+      bool tpl1_mode_cntl_unk16;
+
+      /* The texture unit rounds array indices itself, so the compiler must
+       * not add 0.5 to them.
+       */
+      bool has_array_index_rounding;
+
+      /* 64-bit umax image atomics are supported natively; all other 64-bit
+       * atomics are still lowered to a compare-and-swap loop.
+       */
+      bool has_native_64b_image_umax;
+
+      /* Repeated (rptN) cat4 instructions must be expanded into individual
+       * instructions.
+       */
+      bool has_cat4_rpt_quirk;
+
+      /* GMEM rendering does not work; every render pass uses sysmem. */
+      bool disable_gmem;
+
+      /* The VS reads gl_DrawID, gl_BaseVertex and gl_BaseInstance from
+       * sysval registers filled in by CP_DRAW_INDIRECT_MULTI (see
+       * VFD_CNTL_DRAW_PARAMS) instead of from driver params, and direct
+       * draws are emitted as CP_DRAW_INDIRECT_MULTI so the CP supplies them.
+       */
+      bool has_hw_vs_draw_params;
+
+      /* Render every tile at full density and ignore the contents of the
+       * fragment density map.
+       */
+      bool fdm_requires_full_density;
    } props;
 
 #define FD_QUIRK(info, name) (info)->quirks.name
@@ -614,6 +681,10 @@ struct fd_dev_info {
        * of dst_type
        */
       bool QCTDD06363318_movs_half : 1;
+      /* Control flow in the early preamble may cause corruptions, e.g. with
+       * several back to back draws using the same VS.
+       */
+      bool QCTDD07073560_no_ep_branch : 1;
       /* alias.tex gives wrong results when a tex instruction has a half and
        * a full alias register with the same number, e.g. hr40.x and r40.x.
        */

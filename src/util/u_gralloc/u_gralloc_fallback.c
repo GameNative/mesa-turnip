@@ -35,10 +35,11 @@ get_native_buffer_fds(const native_handle_t *handle, int fds[3])
     * to be first. Access it directly to avoid a dependency on specific
     * gralloc versions.
     */
-   for (int i = 0; i < handle->numFds; i++)
+   int num_fds = MIN2(handle->numFds, 3);
+   for (int i = 0; i < num_fds; i++)
       fds[i] = handle->data[i];
 
-   return handle->numFds;
+   return num_fds;
 }
 
 static int

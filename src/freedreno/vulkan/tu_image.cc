@@ -184,6 +184,8 @@ tu_image_view_init(struct tu_device *device,
       vk_ycbcr_conversion_from_handle(ycbcr_conversion->conversion) : NULL;
    const VkImageViewSampleWeightCreateInfoQCOM *sample_weights =
       vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_SAMPLE_WEIGHT_CREATE_INFO_QCOM);
+   const VkImageViewASTCDecodeModeEXT *astc_decode_mode =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_ASTC_DECODE_MODE_EXT);
 
    vk_image_view_init(&device->vk, &iview->vk, pCreateInfo);
    assert(iview->vk.format != VK_FORMAT_UNDEFINED);
@@ -272,6 +274,25 @@ tu_image_view_init(struct tu_device *device,
    if (conversion) {
       args.chroma_offsets[0] = static_cast<enum fdl_chroma_location>(conversion->state.chroma_offsets[0]);
       args.chroma_offsets[1] = static_cast<enum fdl_chroma_location>(conversion->state.chroma_offsets[1]);
+   }
+
+   /* The decode mode only applies to non-sRGB ASTC views: an sRGB view always
+    * decodes narrow and must ignore it, and UNORM8 is invalid for ASTC HDR.
+    */
+   if (astc_decode_mode && device->physical_device->info->chip >= 8 &&
+       !util_format_is_srgb(args.format) &&
+       util_format_description(args.format)->layout == UTIL_FORMAT_LAYOUT_ASTC) {
+      switch (astc_decode_mode->decodeMode) {
+      case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+         args.astc_decode_mode = FDL_ASTC_DECODE_E5B9G9R9;
+         break;
+      case VK_FORMAT_R8G8B8A8_UNORM:
+         if (!util_format_is_astc_hdr(args.format))
+            args.astc_decode_mode = FDL_ASTC_DECODE_UNORM8;
+         break;
+      default:
+         break;
+      }
    }
 
    if (sample_weights) {
@@ -578,6 +599,10 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
       force_linear_tile = true;
    }
 
+   /* 96-bit images are copied and cleared row by row, which needs linear. */
+   if (image->vk.format == VK_FORMAT_R32G32B32_SFLOAT)
+      force_linear_tile = true;
+
    /* No sense in tiling a 1D image, you'd just waste space and cache locality. */
    if (pCreateInfo->imageType == VK_IMAGE_TYPE_1D) {
       force_linear_tile = true;
@@ -652,6 +677,12 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
             }
             ubwc_enabled = false;
             force_linear_tile = true;
+         } else if (!mutable_ubwc_fc && TU_DEBUG(MUTABLE_UBWC_ALL)) {
+            is_mutable = true;
+            if (format_list_reinterprets_r8g8_r16(vk_format_to_pipe_format(image->vk.format), fmt_list)) {
+               ubwc_enabled = false;
+               force_linear_tile = true;
+            }
          } else if (!mutable_ubwc_fc) {
             if (ubwc_enabled) {
                if (fmt_list && fmt_list->viewFormatCount == 2) {
@@ -684,7 +715,23 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
             }
          } else {
             is_mutable = true;
-            if (!format_list_ubwc_possible(device, fmt_list, pCreateInfo))
+            /* Without a format list, the image could be viewed as a format
+             * that cannot do UBWC at all. Unless TU_DEBUG=nomutableubwc,
+             * assume it is only viewed as UBWC-capable formats, except for
+             * 64-bit storage images, which may be viewed as R64 for atomics,
+             * and sampled 32-bit images, which may be viewed as E5B9G9R9.
+             */
+            bool no_fmt_list = !fmt_list || !fmt_list->viewFormatCount;
+            bool r64_view_possible =
+               vk_format_get_blocksizebits(image->vk.format) == 64 &&
+               (pCreateInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT);
+            bool e5b9g9r9_view_possible =
+               vk_format_get_blocksizebits(image->vk.format) == 32 &&
+               (pCreateInfo->usage & VK_IMAGE_USAGE_SAMPLED_BIT);
+            if (no_fmt_list ?
+                   TU_DEBUG(NO_MUTABLE_UBWC) || r64_view_possible ||
+                   e5b9g9r9_view_possible :
+                   !format_list_ubwc_possible(device, fmt_list, pCreateInfo))
                ubwc_enabled = false;
          }
 
@@ -859,7 +906,12 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
     * explicit DMA-BUF imports). The external allocator doesn't reserve space
     * for LRZ, so appending it would overflow past the allocation.
     */
-   if (util_format_has_depth(desc) && device->use_lrz && !plane_layouts) {
+   /* The LRZ buffer has one layer per array layer, but rendering to a 3D
+    * depth image (a8xx) can use its depth slices as layers. Leave LRZ out
+    * of 3D images rather than size it for every slice.
+    */
+   if (util_format_has_depth(desc) && device->use_lrz && !plane_layouts &&
+       image->vk.image_type != VK_IMAGE_TYPE_3D) {
       /* If FDM offset is enabled, then the LRZ image will be shifted over. We
        * have to overallocate it, but we have no idea how large the tiles it's
        * used with will be. Try to calculate a maximum size of tile that would

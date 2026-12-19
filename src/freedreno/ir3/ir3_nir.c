@@ -817,6 +817,9 @@ ir3_finalize_nir(struct ir3_compiler *compiler,
    NIR_PASS(_, s, nir_lower_frexp);
    NIR_PASS(_, s, nir_lower_amul, ir3_glsl_type_size);
 
+   if (compiler->options.sanitize_cube_coords && compiler->gen >= 8)
+      OPT(s, ir3_nir_sanitize_cube_coords);
+
    OPT(s, nir_lower_tex, &tex_options);
    OPT(s, nir_lower_load_const_to_scalar);
 
@@ -1044,9 +1047,11 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
    MESA_TRACE_FUNC();
 
    if (s->info.stage == MESA_SHADER_FRAGMENT) {
-      /* NOTE: nir_opt_barycentric comes first, since it
-       * produces load_barycentric_at_offset:
+      /* NOTE: ir3_nir_lower_barycentric_coord_at_offset and
+       * nir_opt_barycentric come first, since they produce
+       * load_barycentric_at_offset:
        */
+      NIR_PASS(_, s, ir3_nir_lower_barycentric_coord_at_offset);
       NIR_PASS(_, s, nir_opt_barycentric, true);
       NIR_PASS(_, s, ir3_nir_lower_load_sample_pos);
       NIR_PASS(_, s, ir3_nir_lower_load_barycentric_at_offset);
@@ -1130,12 +1135,15 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
          options.lower_vote_trivial = true;
       }
 
+      if (shader->options.api_wavesize == IR3_HALF_OF_SINGLE)
+         OPT(s, ir3_nir_lower_half_subgroups);
+
       OPT(s, nir_opt_uniform_subgroup, &options);
       OPT(s, nir_lower_subgroups, &options);
       OPT(s, ir3_nir_lower_shuffle, shader);
    }
 
-   if (mesa_shader_stage_is_compute(s->info.stage)) {
+   if (mesa_shader_stage_uses_workgroup(s->info.stage)) {
       bool progress = false;
       NIR_PASS(progress, s, ir3_nir_lower_subgroup_id_cs, shader);
 
@@ -1274,6 +1282,18 @@ atomic_supported(const nir_instr * instr, const void * data)
 {
    /* No atomic 64b arithmetic is supported in A7XX so far */
    return nir_instr_as_intrinsic(instr)->def.bit_size != 64;
+}
+
+static bool
+atomic_supported_64b_image_umax(const nir_instr *instr, const void *data)
+{
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+   if (intr->def.bit_size != 64)
+      return true;
+
+   return intr->intrinsic == nir_intrinsic_bindless_image_atomic &&
+          nir_intrinsic_atomic_op(intr) == nir_atomic_op_umax;
 }
 
 /**
@@ -1479,7 +1499,7 @@ ir3_nir_set_threadsize(struct ir3_shader_variant *v, const nir_shader *s)
    if (v->shader_options.real_wavesize != IR3_SINGLE_OR_DOUBLE)
       return;
 
-   if (mesa_shader_stage_is_compute(v->type)) {
+   if (mesa_shader_stage_uses_workgroup(v->type)) {
       struct ir3_compiler *compiler = v->compiler;
       const shader_info *info = &s->info;
       unsigned threads_per_wg = info->workgroup_size[0] *
@@ -1644,7 +1664,10 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
                    &limit_pressure);
 
    /* Lower scratch writemasks */
-   progress |= OPT(s, nir_lower_atomics, atomic_supported);
+   progress |= OPT(s, nir_lower_atomics,
+                   so->compiler->info->props.has_native_64b_image_umax
+                      ? atomic_supported_64b_image_umax
+                      : atomic_supported);
 
    if (OPT(s, nir_lower_locals_to_regs, 1)) {
       progress = true;
@@ -1730,6 +1753,8 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
    progress |= OPT(s, ir3_nir_lower_ubo_loads, so);
 
    if (so->compiler->gen >= 7 &&
+       (s->info.stage == MESA_SHADER_FRAGMENT ||
+        !so->compiler->info->props.non_fs_descriptor_prefetch_quirk) &&
        !(ir3_shader_debug & (IR3_DBG_NOPREAMBLE | IR3_DBG_NODESCPREFETCH)))
       progress |= OPT(s, ir3_nir_opt_prefetch_descriptors, so);
 
@@ -1833,13 +1858,26 @@ ir3_get_driver_param_info(const nir_shader *shader,
       param_info->offset = IR3_DP_CS(base_group_x);
       break;
    case nir_intrinsic_load_num_workgroups:
-      param_info->offset = IR3_DP_CS(num_work_groups_x);
+      switch (shader->info.stage) {
+      case MESA_SHADER_MESH:
+         param_info->offset = IR3_DP_MESH(num_work_groups_x);
+         break;
+      case MESA_SHADER_TASK:
+         param_info->offset = IR3_DP_TASK(num_work_groups_x);
+         break;
+      case MESA_SHADER_COMPUTE:
+      case MESA_SHADER_KERNEL:
+         param_info->offset = IR3_DP_CS(num_work_groups_x);
+         break;
+      default:
+         UNREACHABLE("unknown stage");
+      }
       break;
    case nir_intrinsic_load_workgroup_size:
       param_info->offset = IR3_DP_CS(local_group_size_x);
       break;
    case nir_intrinsic_load_subgroup_size:
-      if (mesa_shader_stage_is_compute(shader->info.stage)) {
+      if (mesa_shader_stage_uses_workgroup(shader->info.stage)) {
          param_info->offset = IR3_DP_CS(subgroup_size);
       } else if (shader->info.stage == MESA_SHADER_FRAGMENT) {
          param_info->offset = IR3_DP_FS(subgroup_size);
@@ -2146,18 +2184,21 @@ ir3_nir_intrinsic_barycentric_sysval(nir_intrinsic_instr *intr)
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_coord_pixel:
       if (interp_mode == INTERP_MODE_NOPERSPECTIVE)
          sysval = SYSTEM_VALUE_BARYCENTRIC_LINEAR_PIXEL;
       else
          sysval = SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL;
       break;
    case nir_intrinsic_load_barycentric_centroid:
+   case nir_intrinsic_load_barycentric_coord_centroid:
       if (interp_mode == INTERP_MODE_NOPERSPECTIVE)
          sysval = SYSTEM_VALUE_BARYCENTRIC_LINEAR_CENTROID;
       else
          sysval = SYSTEM_VALUE_BARYCENTRIC_PERSP_CENTROID;
       break;
    case nir_intrinsic_load_barycentric_sample:
+   case nir_intrinsic_load_barycentric_coord_sample:
       if (interp_mode == INTERP_MODE_NOPERSPECTIVE)
          sysval = SYSTEM_VALUE_BARYCENTRIC_LINEAR_SAMPLE;
       else

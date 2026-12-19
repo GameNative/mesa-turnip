@@ -370,6 +370,12 @@ enum fdl_chroma_location {
    FDL_CHROMA_LOCATION_MIDPOINT = 1,
 };
 
+enum fdl_astc_decode_mode {
+   FDL_ASTC_DECODE_DEFAULT,
+   FDL_ASTC_DECODE_E5B9G9R9,
+   FDL_ASTC_DECODE_UNORM8,
+};
+
 struct fdl_view_args {
    uint64_t iova;
    uint32_t base_miplevel;
@@ -381,12 +387,15 @@ struct fdl_view_args {
    enum pipe_format format;
    enum fdl_view_type type;
    enum fdl_chroma_location chroma_offsets[2];
+   enum fdl_astc_decode_mode astc_decode_mode;
 
    uint32_t filter_width;
    uint32_t filter_height;
    uint32_t filter_center_x;
    uint32_t filter_center_y;
    uint32_t filter_num_phases;
+
+   bool sample0_only;
 };
 
 #define FDL6_TEX_CONST_DWORDS 16

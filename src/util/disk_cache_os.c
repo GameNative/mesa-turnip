@@ -91,6 +91,7 @@ disk_cache_get_function_identifier(void *ptr, blake3_hasher *ctx)
 #include <pwd.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/types.h>
@@ -952,6 +953,56 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
    blob_finish(&cache_blob);
 }
 
+/* Under Wine the launcher may pass a Windows path such as
+ * C:\users\steamuser\cache in MESA_SHADER_CACHE_DIR. Map it through the
+ * prefix's drive links, as Wine does: $WINEPREFIX/dosdevices/c:/users/...
+ * Without WINEPREFIX, a path in the Steam directory is mapped to the Steam library
+ * the game runs from, found by "/steamapps/" in the working directory.
+ * Returns NULL if the path is not a Windows path or cannot be mapped.
+ */
+static char *
+map_windows_cache_dir(void *mem_ctx, const char *path)
+{
+   static const char steam_dir[] = "Program Files (x86)\\Steam\\";
+
+   if (strlen(path) < 3 || path[1] != ':' ||
+       (path[2] != '\\' && path[2] != '/'))
+      return NULL;
+
+   char drive = path[0];
+   if (drive >= 'A' && drive <= 'Z')
+      drive = drive - 'A' + 'a';
+
+   char *mapped = NULL;
+   /* A copy, because the caller's path may live in the same buffer that
+    * another option lookup reuses.
+    */
+   char *wineprefix = os_get_option_secure_dup("WINEPREFIX");
+   if (wineprefix && *wineprefix) {
+      mapped = ralloc_asprintf(mem_ctx, "%s/dosdevices/%c:/%s", wineprefix,
+                               drive, path + 3);
+   } else if (drive == 'c' &&
+              strncasecmp(path + 3, steam_dir, strlen(steam_dir)) == 0) {
+      char cwd[4096];
+      const char *steamapps =
+         getcwd(cwd, sizeof(cwd)) ? strstr(cwd, "/steamapps/") : NULL;
+      if (steamapps) {
+         mapped = ralloc_asprintf(mem_ctx, "%.*s/%s", (int)(steamapps - cwd),
+                                  cwd, path + 3 + strlen(steam_dir));
+      }
+   }
+   free(wineprefix);
+
+   if (mapped) {
+      for (char *c = mapped; *c; c++) {
+         if (*c == '\\')
+            *c = '/';
+      }
+   }
+
+   return mapped;
+}
+
 /* Determine path for cache based on the first defined name as follows:
  *
  *   $MESA_SHADER_CACHE_DIR/mesa_shader_cache*
@@ -998,6 +1049,10 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
    }
 
    if (path) {
+      char *mapped = map_windows_cache_dir(mem_ctx, path);
+      if (mapped)
+         path = mapped;
+
       path = concatenate_and_mkdir(mem_ctx, path, cache_dir_name, mkdir);
       if (!path)
          return NULL;
