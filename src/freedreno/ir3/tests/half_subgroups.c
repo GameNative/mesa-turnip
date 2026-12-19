@@ -32,13 +32,19 @@ static int failures;
    } while (0)
 
 static nir_shader *
-build_shader(struct ir3_compiler *compiler)
+build_shader(struct ir3_compiler *compiler, bool quads)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, ir3_get_compiler_options(compiler), "half");
-   b.shader->info.workgroup_size[0] = 64;
-   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[0] = quads ? 8 : 64;
+   b.shader->info.workgroup_size[1] = quads ? 8 : 1;
    b.shader->info.workgroup_size[2] = 1;
+   if (quads)
+      b.shader->info.derivative_group = DERIVATIVE_GROUP_QUADS;
+   /* As the Vulkan runtime sets them for requiredSubgroupSize = 32. */
+   b.shader->info.api_subgroup_size = 32;
+   b.shader->info.min_subgroup_size = 32;
+   b.shader->info.max_subgroup_size = 32;
 
    nir_def *x = nir_load_local_invocation_index(&b);
    nir_def *dead = nir_iand(&b, nir_uge_imm(&b, x, 32),
@@ -54,6 +60,7 @@ build_shader(struct ir3_compiler *compiler)
       nir_read_first_invocation(&b, x),
       nir_shuffle(&b, x, id),
       nir_read_invocation(&b, x, nir_imm_int(&b, 3)),
+      nir_load_subgroup_invocation(&b),
       NULL,
    };
 
@@ -192,32 +199,40 @@ main(int argc, char **argv)
    struct ir3_compiler *compiler = ir3_compiler_create(
       NULL, &dev_id, info, &(struct ir3_compiler_options){});
 
-   nir_shader *nir = build_shader(compiler);
-   NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
-   ir3_finalize_nir(compiler, &(struct ir3_shader_nir_options){}, nir);
+   for (unsigned quads = 0; quads < 2; quads++) {
+      printf("%s layout:\n", quads ? "quad" : "linear");
+      nir_shader *nir = build_shader(compiler, quads);
+      NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
+      ir3_finalize_nir(compiler, &(struct ir3_shader_nir_options){}, nir);
 
-   struct ir3_shader_options options = {
-      .api_wavesize = IR3_HALF_OF_SINGLE,
-      .real_wavesize = IR3_SINGLE_ONLY,
-   };
-   struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &options);
+      struct ir3_shader_options options = {
+         .api_wavesize = IR3_HALF_OF_SINGLE,
+         .real_wavesize = IR3_SINGLE_ONLY,
+      };
+      struct ir3_shader *shader =
+         ir3_shader_from_nir(compiler, nir, &options);
 
-   struct ir3_shader_key key = {};
-   struct ir3_shader_variant *v = ir3_shader_create_variant(shader, &key, false);
-   CHECK(v != NULL, "variant did not compile");
+      struct ir3_shader_key key = {};
+      struct ir3_shader_variant *v =
+         ir3_shader_create_variant(shader, &key, false);
+      CHECK(v != NULL, "variant did not compile");
 
-   nir_divergence_analysis(shader->nir);
-   if (argc > 1)
-      nir_print_shader(shader->nir, stdout);
+      nir_divergence_analysis(shader->nir);
+      if (argc > 1)
+         nir_print_shader(shader->nir, stdout);
 
-   check_per_half(shader->nir, nir_intrinsic_reduce, "reduce", 6);
-   check_per_half(shader->nir, nir_intrinsic_exclusive_scan, "exclusive_scan",
-                  2);
-   check_per_half(shader->nir, nir_intrinsic_inclusive_scan, "inclusive_scan",
-                  2);
-   check_reads(shader->nir);
+      check_per_half(shader->nir, nir_intrinsic_reduce, "reduce", 6);
+      check_per_half(shader->nir, nir_intrinsic_exclusive_scan,
+                     "exclusive_scan", 2);
+      check_per_half(shader->nir, nir_intrinsic_inclusive_scan,
+                     "inclusive_scan", 2);
+      check_reads(shader->nir);
+      CHECK(shader->nir->info.max_subgroup_size == 64,
+            "max subgroup size %u after lowering",
+            shader->nir->info.max_subgroup_size);
 
-   ir3_shader_destroy(shader);
+      ir3_shader_destroy(shader);
+   }
    ir3_compiler_destroy(compiler);
    glsl_type_singleton_decref();
 

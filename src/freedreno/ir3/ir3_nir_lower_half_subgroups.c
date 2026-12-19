@@ -501,5 +501,13 @@ ir3_nir_lower_half_subgroups(nir_shader *shader)
    nir_foreach_function_impl (impl, shader)
       progress |= lower_impl(impl);
 
+   /* The shader now describes the whole wave. Range analysis bounds the lane
+    * index and the subgroup size by these, so leaving them at the API size
+    * would let it drop the masks that pick the half.
+    */
+   shader->info.api_subgroup_size = 2 * HALF_SIZE;
+   shader->info.min_subgroup_size = 2 * HALF_SIZE;
+   shader->info.max_subgroup_size = 2 * HALF_SIZE;
+
    return progress;
 }
