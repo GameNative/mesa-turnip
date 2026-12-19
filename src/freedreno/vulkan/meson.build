@@ -54,6 +54,7 @@ libtu_files = files(
   'tu_nir_lower_cooperative_matrix.cc',
   'tu_nir_lower_demote_samples.cc',
   'tu_nir_lower_mesh_aqe.cc',
+  'tu_nir_lower_mesh_compute.cc',
   'tu_nir_lower_multiview.cc',
   'tu_nir_lower_ray_query.cc',
   'tu_pass.cc',
