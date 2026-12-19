@@ -11959,6 +11959,45 @@ tu_mesh_compute_dispatch(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_mesh_compute_barrier<CHIP>(cmd, cs);
 }
 
+static unsigned
+tu_mesh_compute_vs_const_units(struct tu_cmd_buffer *cmd)
+{
+   const struct ir3_shader_variant *vs =
+      cmd->state.shaders[MESA_SHADER_VERTEX]->variant;
+   const unsigned upload_unit = cmd->device->compiler->const_upload_unit;
+   return MAX2(MIN2(upload_unit, vs->constlen), 1);
+}
+
+static unsigned
+tu_mesh_compute_vs_params_dwords(struct tu_cmd_buffer *cmd)
+{
+   const bool invalidate =
+      cmd->device->physical_device->info->props.load_shader_consts_via_preamble;
+   return (invalidate ? 2 : 0) + 4 + 4 * tu_mesh_compute_vs_const_units(cmd);
+}
+
+/* Loads the arena outputs address to c0 of the generated vertex shader. */
+template <chip CHIP>
+static void
+tu_mesh_compute_emit_vs_params(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                               uint64_t outputs)
+{
+   const unsigned units = tu_mesh_compute_vs_const_units(cmd);
+   if (cmd->device->physical_device->info->props.load_shader_consts_via_preamble)
+      tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP, .vs_state = true));
+   tu_cs_emit_pkt7(cs, CP_LOAD_STATE6_GEOM, 3 + 4 * units);
+   tu_cs_emit(cs, CP_LOAD_STATE6_0_DST_OFF(0) |
+                  CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+                  CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
+                  CP_LOAD_STATE6_0_STATE_BLOCK(SB6_VS_SHADER) |
+                  CP_LOAD_STATE6_0_NUM_UNIT(units));
+   tu_cs_emit(cs, 0);
+   tu_cs_emit(cs, 0);
+   tu_cs_emit_qw(cs, outputs);
+   for (unsigned i = 2; i < 4 * units; i++)
+      tu_cs_emit(cs, 0);
+}
+
 /* Prepares the memory and the graphics state of a call. */
 template <chip CHIP>
 static bool
@@ -12017,30 +12056,13 @@ tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_cs_emit_qw(cs, 0);
 
    /* The arena address in c0 of the vertex stage, for every draw pass of
-    * the call.
+    * the call. Each draw also loads it right before it runs.
     */
-   const struct ir3_shader_variant *vs =
-      cmd->state.shaders[MESA_SHADER_VERTEX]->variant;
-   const unsigned upload_unit = cmd->device->compiler->const_upload_unit;
-   const unsigned units = MAX2(MIN2(upload_unit, vs->constlen), 1);
-   const bool invalidate =
-      cmd->device->physical_device->info->props.load_shader_consts_via_preamble;
    struct tu_cs vs_cs;
    struct tu_draw_state vs_params =
-      tu_cs_draw_state(&cmd->sub_cs, &vs_cs, (invalidate ? 2 : 0) + 4 + 4 * units);
-   if (invalidate)
-      tu_cs_emit_regs(&vs_cs, SP_UPDATE_CNTL(CHIP, .vs_state = true));
-   tu_cs_emit_pkt7(&vs_cs, CP_LOAD_STATE6_GEOM, 3 + 4 * units);
-   tu_cs_emit(&vs_cs, CP_LOAD_STATE6_0_DST_OFF(0) |
-                      CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
-                      CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
-                      CP_LOAD_STATE6_0_STATE_BLOCK(SB6_VS_SHADER) |
-                      CP_LOAD_STATE6_0_NUM_UNIT(units));
-   tu_cs_emit(&vs_cs, 0);
-   tu_cs_emit(&vs_cs, 0);
-   tu_cs_emit_qw(&vs_cs, d->outputs);
-   for (unsigned i = 2; i < 4 * units; i++)
-      tu_cs_emit(&vs_cs, 0);
+      tu_cs_draw_state(&cmd->sub_cs, &vs_cs,
+                       tu_mesh_compute_vs_params_dwords(cmd));
+   tu_mesh_compute_emit_vs_params<CHIP>(cmd, &vs_cs, d->outputs);
    assert(vs_cs.cur == vs_cs.end);
 
    tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
@@ -12186,6 +12208,9 @@ tu_mesh_compute_chunk(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
                                   ARRAY_SIZE(params), &info);
 
    tu_set_render_mode<CHIP>(cs, {RM6_DIRECT_RENDER});
+
+   /* The compute passes since the draw states ran may have dropped it. */
+   tu_mesh_compute_emit_vs_params<CHIP>(cmd, cs, d->outputs);
 
    tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 6);
    tu_cs_emit(cs, d->initiator);
