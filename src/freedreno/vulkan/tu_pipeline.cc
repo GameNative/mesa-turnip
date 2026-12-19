@@ -2277,8 +2277,14 @@ tu_pipeline_allocate_cs(struct tu_device *dev,
       if (set_combined_state(builder, pipeline,
                              VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
                              VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)) {
+         /* Only A6XX emits the load state. The other chips get a fixed
+          * margin instead of the slack it used to give, so a state estimate
+          * that runs short does not spill into a separate BO.
+          */
          if (dev->physical_device->info->chip == A6XX)
             size += tu6_load_state_size(pipeline, layout);
+         else
+            size += 256;
 
          const struct tu_shader *mesh = pipeline->shaders[MESA_SHADER_MESH];
          const struct tu_shader *fs = pipeline->shaders[MESA_SHADER_FRAGMENT];
