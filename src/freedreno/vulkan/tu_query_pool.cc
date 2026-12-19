@@ -646,11 +646,22 @@ wait_for_available(struct tu_device *device, struct tu_query_pool *pool,
     * scheduler friendly way instead of busy polling once the patch has landed
     * upstream. */
    struct query_slot *slot = slot_address(pool, query);
+   uint64_t start = os_time_get_nano();
    uint64_t abs_timeout = os_time_get_absolute_timeout(
          WAIT_TIMEOUT * NSEC_PER_SEC);
-   while(os_time_get_nano() < abs_timeout) {
+   /* With TU_DEBUG=querysleep, spin briefly, then sleep with a growing
+    * interval (at most 500 us) so a long wait does not hold a CPU core the
+    * application needs.
+    */
+   int64_t sleep_us = 20;
+   uint64_t now;
+   while ((now = os_time_get_nano()) < abs_timeout) {
       if (query_is_available(slot))
          return VK_SUCCESS;
+      if (TU_DEBUG(QUERY_SLEEP) && now - start > 50 * 1000) {
+         os_time_sleep(sleep_us);
+         sleep_us = MIN2(sleep_us * 2, 500);
+      }
    }
    return vk_error(device, VK_TIMEOUT);
 }
