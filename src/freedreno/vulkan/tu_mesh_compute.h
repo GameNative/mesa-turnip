@@ -8,40 +8,46 @@
  *
  * The hardware mesh pipeline is not used. Task and mesh shaders are lowered
  * to compute shaders, and the pre-rasterization stage of a mesh pipeline is
- * a generated vertex shader. A mesh draw is recorded into the render pass's
- * draw CS, which is forced to sysmem, as a series of passes separated by a
- * wait for idle and cache maintenance:
+ * a generated vertex shader. Every vkCmdDrawMeshTasks*EXT call is recorded
+ * into the render pass's draw CS, which is forced to sysmem, as a series of
+ * passes separated by a wait for idle and cache maintenance. All the draws
+ * of one call (one, drawCount or the draw count) go through the passes
+ * together, so recording does not depend on the number of draws.
  *
- * 1. Task pass (task shader only). The task shader runs as a compute
- *    dispatch over the draw's grid, direct or from the indirect buffer.
- *    Task workgroup t (flat index) writes its payload to
- *    payload + t * payload_stride and a launch record { x, y, z, x * y * z }
- *    to records + t * 16, all zero when it launches nothing. Workgroups at
- *    or past the record capacity share a spare slot.
+ * 1. Draw setup. A driver-built compute shader reads the grids of the
+ *    draws (a single one written by the CP for direct draws), up to the
+ *    draw count, and writes a draw record { x, y, z, prefix } for each,
+ *    where prefix is the exclusive prefix sum of x * y * z over the draws.
+ *    Without a task shader these are the mesh workgroups; with one they are
+ *    the task workgroups, and the shader writes the dispatch arguments of
+ *    the task pass.
  *
- * 2. Setup pass (task shader or counts on the GPU). A driver-built compute
- *    shader of one invocation reads the grid (and the draw count for
- *    vkCmdDrawMeshTasksIndirectCountEXT) and, with a task shader, turns the
- *    per-task counts into exclusive prefix sums. It writes the control
- *    block: the total number of mesh workgroups N, the mesh grid, and for
- *    each of TU_MESH_COMPUTE_MAX_CHUNKS chunks an execute flag,
- *    CP_EXEC_CS_INDIRECT arguments and draw arguments. Work that does not
- *    fit sets a sticky overflow word that is reported when the command
- *    buffer is reset or destroyed.
+ * 2. Task pass (task shader only). The task shader runs as one dispatch
+ *    over all task workgroups of the call. Workgroup t finds its draw by
+ *    binary search in the draw records, writes its payload to
+ *    payload + t * payload_stride, its draw index to task_draws + 4 * t and
+ *    a launch record { x, y, z, x * y * z } to records + t * 16, all zero
+ *    when it launches nothing.
  *
- *    Direct draws without a task shader skip it: N is known when recording
- *    and the number of chunks is exact.
+ * 3. Task setup (task shader only). The same scan turns the launch counts
+ *    into exclusive prefix sums; their total is the number of mesh
+ *    workgroups.
  *
- * 3. For each chunk: mesh pass, then draw pass. Chunks after the first run
- *    under CP_COND_EXEC on their flag when the counts live on the GPU.
+ *    Both setups also prepare the first chunk in the control block: its
+ *    base, its CP_EXEC_CS_INDIRECT arguments, its draw arguments and an
+ *    execute flag. Work past the memory of the draw sets a sticky overflow
+ *    word that is reported when the command buffer is reset or destroyed.
+ *
+ * 4. Chunks, from a command stream recorded once per call. Each chunk is
+ *    called under CP_COND_EXEC on the execute flag, which also skips all
+ *    later chunks once it is clear:
  *
  *    Mesh pass: the mesh shader runs as a one-dimensional dispatch of at
  *    most C workgroups. Workgroup i of the chunk based at B is the mesh
- *    workgroup g = B + i of the draw. Without a task shader g is split into
- *    the 3D id over the draw's grid. With one, the task t that launched g is
- *    found by binary search in the prefix sums, and g - prefix[t] is split
- *    over the grid that task t launched. Outputs go to slot i of the output
- *    arena:
+ *    workgroup g = B + i of the call. The record that launched g (a task's
+ *    launch record, or a draw record without a task shader) is found by
+ *    binary search, and g - prefix is split over the grid of that record.
+ *    Outputs go to slot i of the output arena:
  *
  *       vertex records     max_vertices   * vtx_stride bytes
  *       primitive records  max_primitives * prim_stride bytes
@@ -58,17 +64,19 @@
  *    the primitive and read flat; PrimitiveId travels in
  *    TU_MESH_COMPUTE_PRIMITIVE_ID_SLOT.
  *
- * Draws run in submission order; primitive order within a draw follows the
- * chunks. Multiview is not supported.
+ *    Advance pass: a one-invocation shader moves the control block to the
+ *    next chunk.
+ *
+ *    Direct draws without a task shader skip the setup: the number of mesh
+ *    workgroups is known when recording and the chunks are recorded
+ *    directly.
+ *
+ * Draws run in submission order; primitive order within a call follows the
+ * draws and the chunks. Multiview is not supported.
  *
  * Parameters reach the passes in c0..c(TU_MESH_COMPUTE_CONST_VEC4 - 1),
- * which every shader of the path keeps free:
- *
- *    task:   c0.xy records, c0.zw payload, c1.w draw id, c2.x capacity
- *    mesh:   c0.xy control block, c0.z chunk base, c0.w draw id,
- *            c1.xy output arena, c1.zw payload, c2.xy launch records
- *    vertex: c0.xy output arena
- *    setup:  see tu_mesh_compute_build_setup()
+ * which every shader of the path keeps free; the TU_MESH_COMPUTE_* defines
+ * below give their dwords.
  *
  * The arena is per command buffer, so concurrent submissions do not share
  * it, and is reused by every mesh draw of the command buffer.
@@ -81,11 +89,16 @@
 
 #include "nir.h"
 
-#define TU_MESH_COMPUTE_MAX_CHUNKS 32
+/* Chunks a call may run. */
+#define TU_MESH_COMPUTE_MAX_CHUNKS 128
 /* Bytes of mesh outputs one chunk may write. */
 #define TU_MESH_COMPUTE_OUTPUT_BUDGET (16 * 1024 * 1024)
-/* Bytes of launch records and payloads of one draw. */
+/* Bytes of launch records, draw indices and payloads of one call. */
 #define TU_MESH_COMPUTE_TASK_BUDGET (8 * 1024 * 1024)
+/* Draws one call may run. */
+#define TU_MESH_COMPUTE_MAX_DRAWS 65536
+/* Task or mesh workgroups one launch counts at most. */
+#define TU_MESH_COMPUTE_MAX_LAUNCH (1u << 22)
 
 #define TU_MESH_COMPUTE_PRIMITIVE_ID_SLOT VARYING_SLOT_TEX0
 
@@ -95,39 +108,52 @@
 /* Const file layout, in dwords. */
 #define TU_MESH_COMPUTE_TASK_RECORDS 0
 #define TU_MESH_COMPUTE_TASK_PAYLOAD 2
-#define TU_MESH_COMPUTE_TASK_DRAW_ID 7
-#define TU_MESH_COMPUTE_TASK_CAPACITY 8
+#define TU_MESH_COMPUTE_TASK_CONTROL 4
+#define TU_MESH_COMPUTE_TASK_DRAWS 6
+#define TU_MESH_COMPUTE_TASK_DRAW_IDS 8
 
 #define TU_MESH_COMPUTE_MESH_CONTROL 0
-#define TU_MESH_COMPUTE_MESH_CHUNK_BASE 2
-#define TU_MESH_COMPUTE_MESH_DRAW_ID 3
+#define TU_MESH_COMPUTE_MESH_LAUNCHES 2
 #define TU_MESH_COMPUTE_MESH_ARENA 4
 #define TU_MESH_COMPUTE_MESH_PAYLOAD 6
-#define TU_MESH_COMPUTE_MESH_PREFIX 8
+#define TU_MESH_COMPUTE_MESH_DRAW_IDS 8
 
 #define TU_MESH_COMPUTE_VS_ARENA 0
 
 #define TU_MESH_COMPUTE_SETUP_CONTROL 0
 #define TU_MESH_COMPUTE_SETUP_RECORDS 2
 #define TU_MESH_COMPUTE_SETUP_GRID 4
-#define TU_MESH_COMPUTE_SETUP_CHUNK 6
-#define TU_MESH_COMPUTE_SETUP_VERTS_PER_WG 7
-#define TU_MESH_COMPUTE_SETUP_CAPACITY 8
-#define TU_MESH_COMPUTE_SETUP_DRAW_INDEX 9
-#define TU_MESH_COMPUTE_SETUP_COUNT 10
-#define TU_MESH_COMPUTE_SETUP_OVERFLOW 12
+#define TU_MESH_COMPUTE_SETUP_COUNT 6
+#define TU_MESH_COMPUTE_SETUP_OVERFLOW 8
+#define TU_MESH_COMPUTE_SETUP_STRIDE 10
+#define TU_MESH_COMPUTE_SETUP_MAX_DRAWS 11
+#define TU_MESH_COMPUTE_SETUP_CAPACITY 12
 
-/* Control block written by the setup pass, in dwords. */
-#define TU_MESH_COMPUTE_CB_TOTAL 0
+/* Control block, in dwords. */
+#define TU_MESH_COMPUTE_CB_MESH_TOTAL 0
 #define TU_MESH_COMPUTE_CB_TASK_COUNT 1
-#define TU_MESH_COMPUTE_CB_GRID 4
-#define TU_MESH_COMPUTE_CB_CHUNK_FLAGS 8
-#define TU_MESH_COMPUTE_CB_DISPATCH                                          \
-   (TU_MESH_COMPUTE_CB_CHUNK_FLAGS + TU_MESH_COMPUTE_MAX_CHUNKS)
-#define TU_MESH_COMPUTE_CB_DRAW                                              \
-   (TU_MESH_COMPUTE_CB_DISPATCH + 4 * TU_MESH_COMPUTE_MAX_CHUNKS)
-#define TU_MESH_COMPUTE_CB_DWORDS                                            \
-   (TU_MESH_COMPUTE_CB_DRAW + 4 * TU_MESH_COMPUTE_MAX_CHUNKS)
+#define TU_MESH_COMPUTE_CB_DRAW_COUNT 2
+#define TU_MESH_COMPUTE_CB_FLAG 3
+#define TU_MESH_COMPUTE_CB_TASK_DISPATCH 4
+#define TU_MESH_COMPUTE_CB_DISPATCH 8
+#define TU_MESH_COMPUTE_CB_DRAW 12
+#define TU_MESH_COMPUTE_CB_BASE 16
+#define TU_MESH_COMPUTE_CB_CHUNK 17
+#define TU_MESH_COMPUTE_CB_VERTS_PER_WG 18
+#define TU_MESH_COMPUTE_CB_DWORDS 32
+
+/* Kinds of driver-built shaders. */
+enum tu_mesh_compute_setup {
+   /* Draw setup without a task shader. */
+   TU_MESH_COMPUTE_SETUP_DRAWS_MESH,
+   /* Draw setup with a task shader. */
+   TU_MESH_COMPUTE_SETUP_DRAWS_TASK,
+   /* Task setup. */
+   TU_MESH_COMPUTE_SETUP_TASKS,
+   /* Advance to the next chunk. */
+   TU_MESH_COMPUTE_SETUP_ADVANCE,
+   TU_MESH_COMPUTE_SETUP_COUNT_KINDS,
+};
 
 /* Role of a shader in the compute mesh path. */
 enum tu_mesh_compute_stage {
@@ -184,7 +210,7 @@ tu_mesh_compute_build_vs(const nir_shader_compiler_options *options,
 
 nir_shader *
 tu_mesh_compute_build_setup(const nir_shader_compiler_options *options,
-                            bool has_task);
+                            enum tu_mesh_compute_setup kind);
 
 bool
 tu_nir_lower_fs_for_compute_mesh(nir_shader *fs);

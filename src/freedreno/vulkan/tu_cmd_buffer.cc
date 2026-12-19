@@ -4637,6 +4637,7 @@ tu_create_cmd_buffer(struct vk_command_pool *pool,
    tu_cs_init(&cmd_buffer->sub_cs, device, TU_CS_MODE_SUB_STREAM, 2048, "draw sub cs");
    tu_cs_init(&cmd_buffer->pre_chain.draw_cs, device, TU_CS_MODE_GROW, 4096, "prechain draw cs");
    tu_cs_init(&cmd_buffer->pre_chain.draw_epilogue_cs, device, TU_CS_MODE_GROW, 4096, "prechain draw epiligoue cs");
+   tu_cs_init(&cmd_buffer->mesh_compute_cs, device, TU_CS_MODE_GROW, 4096, "mesh compute cs");
 
    for (unsigned i = 0; i < MAX_BIND_POINTS; i++)
       cmd_buffer->descriptors[i].push_set.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET;
@@ -4662,6 +4663,7 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
    tu_cs_finish(&cmd_buffer->sub_cs);
    tu_cs_finish(&cmd_buffer->pre_chain.draw_cs);
    tu_cs_finish(&cmd_buffer->pre_chain.draw_epilogue_cs);
+   tu_cs_finish(&cmd_buffer->mesh_compute_cs);
 
    if (TU_DEBUG_START(CHECK_CMD_BUFFER_STATUS)) {
       tu_cmd_buffer_status_check_idle(cmd_buffer);
@@ -4752,6 +4754,7 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    tu_cs_reset(&cmd_buffer->sub_cs);
    tu_cs_reset(&cmd_buffer->pre_chain.draw_cs);
    tu_cs_reset(&cmd_buffer->pre_chain.draw_epilogue_cs);
+   tu_cs_reset(&cmd_buffer->mesh_compute_cs);
 
    cmd_buffer->autotune_ctx.reset(*cmd_buffer->device->autotune);
 
@@ -11567,36 +11570,29 @@ tu_dispatch_unaligned_indirect(VkCommandBuffer commandBuffer,
 struct tu_mesh_compute_draw {
    const struct tu_shader *task;
    const struct tu_shader *mesh;
-   const struct tu_shader *setup;
    const struct tu_mesh_compute_layout *l;
    uint64_t overflow;
    uint64_t control;
+   uint64_t draws;
    uint64_t records;
+   uint64_t draw_ids;
    uint64_t payload;
    uint64_t outputs;
    uint64_t zero;
-   /* Launch records the task pass may write, without the spare one. */
+   uint32_t max_draws;
+   /* Task workgroups of the call the arena holds. */
    uint32_t capacity;
    /* Mesh workgroups per chunk. */
    uint32_t chunk;
    uint32_t verts_per_wg;
    uint32_t initiator;
-   struct tu_draw_state vs_params;
 };
-
-/* Upper bound of the dwords of one pass, with its barrier. */
-static uint32_t
-tu_mesh_compute_pass_dwords(struct tu_cmd_buffer *cmd,
-                            const struct tu_shader *shader)
-{
-   return shader->state.size + tu_cs_consts_size(cmd, shader) + 320;
-}
 
 static void
 tu_mesh_compute_report_overflow(struct tu_device *dev)
 {
    if (!p_atomic_xchg(&dev->mesh_compute_overflow_reported, 1)) {
-      mesa_logw("turnip: a compute mesh draw had more task or mesh "
+      mesa_logw("turnip: a compute mesh draw had more draws, task or mesh "
                 "workgroups than fit in its memory; the rest were not drawn");
    }
 }
@@ -11613,23 +11609,31 @@ tu_mesh_compute_free_arenas(struct tu_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->mesh_compute_arenas);
 }
 
-/* Sets up the memory of a draw with the given task record capacity and
- * mesh workgroups per chunk.
- */
+/* Task workgroups a call may run. */
+static uint32_t
+tu_mesh_compute_task_capacity(const struct tu_mesh_compute_layout *l)
+{
+   if (!l->has_task)
+      return 0;
+   return MAX2(TU_MESH_COMPUTE_TASK_BUDGET / (20 + l->payload_stride), 1);
+}
+
+/* Sets up the memory of a call of at most max_draws draws. */
 static bool
 tu_mesh_compute_arena(struct tu_cmd_buffer *cmd,
-                      struct tu_mesh_compute_draw *d,
-                      uint32_t capacity, uint32_t chunk)
+                      struct tu_mesh_compute_draw *d)
 {
    const struct tu_mesh_compute_layout *l = d->l;
 
    uint64_t control = 64;
-   uint64_t records = align64(control + TU_MESH_COMPUTE_CB_DWORDS * 4, 64);
-   uint64_t payload = align64(records + (uint64_t) (capacity + 1) * 16, 64);
+   uint64_t draws = align64(control + TU_MESH_COMPUTE_CB_DWORDS * 4, 64);
+   uint64_t records = align64(draws + (uint64_t) d->max_draws * 16, 64);
+   uint64_t draw_ids = records + (uint64_t) d->capacity * 16;
+   uint64_t payload = align64(draw_ids + (uint64_t) d->capacity * 4, 64);
    uint64_t outputs = align64(payload +
-                              (uint64_t) (capacity + 1) * l->payload_stride,
+                              (uint64_t) d->capacity * l->payload_stride,
                               256);
-   uint64_t size = align64(outputs + (uint64_t) chunk * l->workgroup_size,
+   uint64_t size = align64(outputs + (uint64_t) d->chunk * l->workgroup_size,
                            4096);
 
    struct tu_bo *bo = NULL;
@@ -11660,30 +11664,33 @@ tu_mesh_compute_arena(struct tu_cmd_buffer *cmd,
 
    d->overflow = bo->iova;
    d->control = bo->iova + control;
+   d->draws = bo->iova + draws;
    d->records = bo->iova + records;
+   d->draw_ids = bo->iova + draw_ids;
    d->payload = bo->iova + payload;
    d->outputs = bo->iova + outputs;
-   d->capacity = capacity;
-   d->chunk = chunk;
    return true;
 }
 
-/* Prepares the graphics state of the draw passes. */
+/* Prepares the memory and the graphics state of a call. */
 template <chip CHIP>
 static bool
 tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
                            struct tu_mesh_compute_draw *d,
-                           uint32_t capacity, uint32_t chunk)
+                           uint32_t max_draws, uint32_t capacity,
+                           uint32_t chunk)
 {
    d->mesh = cmd->state.shaders[MESA_SHADER_MESH];
    d->l = &d->mesh->mesh_compute;
    d->task = d->l->has_task ? cmd->state.shaders[MESA_SHADER_TASK] : NULL;
-   d->setup = cmd->device->mesh_compute_setup[d->l->has_task];
    d->verts_per_wg = d->l->max_primitives * d->l->verts_per_prim;
+   d->max_draws = max_draws;
+   d->capacity = capacity;
+   d->chunk = chunk;
 
    cmd->state.rp.has_mesh = true;
 
-   if (!tu_mesh_compute_arena(cmd, d, capacity, chunk))
+   if (!tu_mesh_compute_arena(cmd, d))
       return false;
 
    struct tu_cs_memory zero;
@@ -11722,7 +11729,9 @@ tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
                                                 TU_DYNAMIC_STATE_VERTEX_INPUT));
    tu_cs_emit_qw(cs, 0);
 
-   /* The arena address in c0 of the vertex stage. */
+   /* The arena address in c0 of the vertex stage, for every draw pass of
+    * the call.
+    */
    const struct ir3_shader_variant *vs =
       cmd->state.shaders[MESA_SHADER_VERTEX]->variant;
    const unsigned upload_unit = cmd->device->compiler->const_upload_unit;
@@ -11730,8 +11739,8 @@ tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    const bool invalidate =
       cmd->device->physical_device->info->props.load_shader_consts_via_preamble;
    struct tu_cs vs_cs;
-   d->vs_params = tu_cs_draw_state(&cmd->sub_cs, &vs_cs,
-                                   (invalidate ? 2 : 0) + 4 + 4 * units);
+   struct tu_draw_state vs_params =
+      tu_cs_draw_state(&cmd->sub_cs, &vs_cs, (invalidate ? 2 : 0) + 4 + 4 * units);
    if (invalidate)
       tu_cs_emit_regs(&vs_cs, SP_UPDATE_CNTL(CHIP, .vs_state = true));
    tu_cs_emit_pkt7(&vs_cs, CP_LOAD_STATE6_GEOM, 3 + 4 * units);
@@ -11746,6 +11755,15 @@ tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    for (unsigned i = 2; i < 4 * units; i++)
       tu_cs_emit(&vs_cs, 0);
    assert(vs_cs.cur == vs_cs.end);
+
+   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, vs_params);
+
+   /* What the setup and advance passes read besides their params. */
+   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+   tu_cs_emit_qw(cs, d->control + TU_MESH_COMPUTE_CB_CHUNK * 4);
+   tu_cs_emit(cs, d->chunk);
+   tu_cs_emit(cs, d->verts_per_wg);
 
    return true;
 }
@@ -11803,7 +11821,7 @@ tu_mesh_compute_dispatch(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
 
    tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
 
-   /* The program state is copied: the draw CS may not call other IBs. */
+   /* The program state is copied: the draw CS calls no IBs of its own. */
    tu_cs_reserve(cs, shader->state.size);
    tu_cs_emit_array(cs, shader->state_map, shader->state.size);
 
@@ -11901,90 +11919,91 @@ tu_mesh_compute_dispatch(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
 
 template <chip CHIP>
 static void
-tu_mesh_compute_task_pass(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
-                          const struct tu_mesh_compute_draw *d,
-                          uint32_t draw_id,
-                          const struct tu_dispatch_info *info)
-{
-   uint32_t params[12] = {};
-   params[TU_MESH_COMPUTE_TASK_RECORDS] = d->records;
-   params[TU_MESH_COMPUTE_TASK_RECORDS + 1] = d->records >> 32;
-   params[TU_MESH_COMPUTE_TASK_PAYLOAD] = d->payload;
-   params[TU_MESH_COMPUTE_TASK_PAYLOAD + 1] = d->payload >> 32;
-   params[TU_MESH_COMPUTE_TASK_DRAW_ID] = draw_id;
-   params[TU_MESH_COMPUTE_TASK_CAPACITY] = d->capacity;
-   tu_mesh_compute_dispatch<CHIP>(cmd, cs, d->task, true, params, ARRAY_SIZE(params),
-                                  info);
-}
-
-/* grid is the address of the grid, count the address of the draw count or
- * 0.
- */
-template <chip CHIP>
-static void
 tu_mesh_compute_setup_pass(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
                            const struct tu_mesh_compute_draw *d,
-                           uint64_t grid, uint32_t draw_index, uint64_t count)
+                           enum tu_mesh_compute_setup kind, uint64_t grid,
+                           uint32_t stride, uint64_t count)
 {
    uint32_t params[16] = {};
+   const uint64_t records =
+      kind == TU_MESH_COMPUTE_SETUP_TASKS ? d->records : d->draws;
    params[TU_MESH_COMPUTE_SETUP_CONTROL] = d->control;
    params[TU_MESH_COMPUTE_SETUP_CONTROL + 1] = d->control >> 32;
-   params[TU_MESH_COMPUTE_SETUP_RECORDS] = d->records;
-   params[TU_MESH_COMPUTE_SETUP_RECORDS + 1] = d->records >> 32;
+   params[TU_MESH_COMPUTE_SETUP_RECORDS] = records;
+   params[TU_MESH_COMPUTE_SETUP_RECORDS + 1] = records >> 32;
    params[TU_MESH_COMPUTE_SETUP_GRID] = grid;
    params[TU_MESH_COMPUTE_SETUP_GRID + 1] = grid >> 32;
-   params[TU_MESH_COMPUTE_SETUP_CHUNK] = d->chunk;
-   params[TU_MESH_COMPUTE_SETUP_VERTS_PER_WG] = d->verts_per_wg;
-   params[TU_MESH_COMPUTE_SETUP_CAPACITY] = d->capacity;
-   params[TU_MESH_COMPUTE_SETUP_DRAW_INDEX] = draw_index;
    params[TU_MESH_COMPUTE_SETUP_COUNT] = count;
    params[TU_MESH_COMPUTE_SETUP_COUNT + 1] = count >> 32;
    params[TU_MESH_COMPUTE_SETUP_OVERFLOW] = d->overflow;
    params[TU_MESH_COMPUTE_SETUP_OVERFLOW + 1] = d->overflow >> 32;
+   params[TU_MESH_COMPUTE_SETUP_STRIDE] = stride;
+   params[TU_MESH_COMPUTE_SETUP_MAX_DRAWS] = d->max_draws;
+   params[TU_MESH_COMPUTE_SETUP_CAPACITY] = d->capacity;
 
    struct tu_dispatch_info info = {};
    info.blocks[0] = info.blocks[1] = info.blocks[2] = 1;
-   tu_mesh_compute_dispatch<CHIP>(cmd, cs, d->setup, false, params, ARRAY_SIZE(params),
-                                  &info);
+   tu_mesh_compute_dispatch<CHIP>(cmd, cs, cmd->device->mesh_compute_setup[kind],
+                                  false, params, ARRAY_SIZE(params), &info);
 }
 
-/* Mesh pass of the chunk starting at workgroup base, then its draw. The
- * workgroup count is count, or with count 0 the chunk's dispatch arguments
- * in the control block.
+template <chip CHIP>
+static void
+tu_mesh_compute_task_pass(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                          const struct tu_mesh_compute_draw *d)
+{
+   uint32_t params[16] = {};
+   params[TU_MESH_COMPUTE_TASK_RECORDS] = d->records;
+   params[TU_MESH_COMPUTE_TASK_RECORDS + 1] = d->records >> 32;
+   params[TU_MESH_COMPUTE_TASK_PAYLOAD] = d->payload;
+   params[TU_MESH_COMPUTE_TASK_PAYLOAD + 1] = d->payload >> 32;
+   params[TU_MESH_COMPUTE_TASK_CONTROL] = d->control;
+   params[TU_MESH_COMPUTE_TASK_CONTROL + 1] = d->control >> 32;
+   params[TU_MESH_COMPUTE_TASK_DRAWS] = d->draws;
+   params[TU_MESH_COMPUTE_TASK_DRAWS + 1] = d->draws >> 32;
+   params[TU_MESH_COMPUTE_TASK_DRAW_IDS] = d->draw_ids;
+   params[TU_MESH_COMPUTE_TASK_DRAW_IDS + 1] = d->draw_ids >> 32;
+
+   struct tu_dispatch_info info = {};
+   info.indirect = d->control + TU_MESH_COMPUTE_CB_TASK_DISPATCH * 4;
+   tu_mesh_compute_dispatch<CHIP>(cmd, cs, d->task, true, params,
+                                  ARRAY_SIZE(params), &info);
+}
+
+/* Mesh pass of the chunk the control block points at, then its draw. count
+ * is the number of workgroups, or 0 to take the chunk's arguments from the
+ * control block.
  */
 template <chip CHIP>
 static void
 tu_mesh_compute_chunk(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
                       const struct tu_mesh_compute_draw *d,
-                      uint32_t draw_id, uint32_t k, uint32_t base,
                       uint32_t count, uint64_t draw_args)
 {
-   uint32_t params[12] = {};
+   const uint64_t launches = d->task ? d->records : d->draws;
+   uint32_t params[16] = {};
    params[TU_MESH_COMPUTE_MESH_CONTROL] = d->control;
    params[TU_MESH_COMPUTE_MESH_CONTROL + 1] = d->control >> 32;
-   params[TU_MESH_COMPUTE_MESH_CHUNK_BASE] = base;
-   params[TU_MESH_COMPUTE_MESH_DRAW_ID] = draw_id;
+   params[TU_MESH_COMPUTE_MESH_LAUNCHES] = launches;
+   params[TU_MESH_COMPUTE_MESH_LAUNCHES + 1] = launches >> 32;
    params[TU_MESH_COMPUTE_MESH_ARENA] = d->outputs;
    params[TU_MESH_COMPUTE_MESH_ARENA + 1] = d->outputs >> 32;
    params[TU_MESH_COMPUTE_MESH_PAYLOAD] = d->payload;
    params[TU_MESH_COMPUTE_MESH_PAYLOAD + 1] = d->payload >> 32;
-   params[TU_MESH_COMPUTE_MESH_PREFIX] = d->records;
-   params[TU_MESH_COMPUTE_MESH_PREFIX + 1] = d->records >> 32;
+   params[TU_MESH_COMPUTE_MESH_DRAW_IDS] = d->draw_ids;
+   params[TU_MESH_COMPUTE_MESH_DRAW_IDS + 1] = d->draw_ids >> 32;
 
    struct tu_dispatch_info info = {};
    if (count) {
       info.blocks[0] = count;
       info.blocks[1] = info.blocks[2] = 1;
    } else {
-      info.indirect = d->control + (TU_MESH_COMPUTE_CB_DISPATCH + 4 * k) * 4;
+      info.indirect = d->control + TU_MESH_COMPUTE_CB_DISPATCH * 4;
    }
-   tu_mesh_compute_dispatch<CHIP>(cmd, cs, d->mesh, true, params, ARRAY_SIZE(params),
-                                  &info);
+   tu_mesh_compute_dispatch<CHIP>(cmd, cs, d->mesh, true, params,
+                                  ARRAY_SIZE(params), &info);
 
    tu_set_render_mode<CHIP>(cs, {RM6_DIRECT_RENDER});
-
-   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
-   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, d->vs_params);
 
    tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 6);
    tu_cs_emit(cs, d->initiator);
@@ -11999,45 +12018,55 @@ tu_mesh_compute_chunk(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_cs_emit_wfi(cs);
 }
 
-/* The chunks of a draw whose mesh workgroup count is on the GPU, each run
- * if the setup pass gave it work.
+/* Runs the chunks whose number is only known on the GPU. A chunk, with the
+ * pass that moves the control block to the next one, is recorded once and
+ * called while the execute flag is set. The draw CS is an IB2, so the chunk
+ * runs as an IB3, which the compute mesh mode can count on (A8XX only).
  */
 template <chip CHIP>
 static void
 tu_mesh_compute_gpu_chunks(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
-                           const struct tu_mesh_compute_draw *d,
-                           uint32_t draw_id)
+                           const struct tu_mesh_compute_draw *d)
 {
-   const uint32_t max_dwords = tu_mesh_compute_pass_dwords(cmd, d->mesh) + 32;
+   assert(CHIP >= A8XX);
+   struct tu_cs *chunk_cs = &cmd->mesh_compute_cs;
+   const uint32_t first_entry = chunk_cs->entry_count;
 
-   for (uint32_t k = 0; k < TU_MESH_COMPUTE_MAX_CHUNKS; k++) {
-      tu_cs_reserve(cs, 7 + max_dwords);
-      if (cs->status != VK_SUCCESS)
-         return;
+   tu_cs_begin(chunk_cs);
+   tu_mesh_compute_chunk<CHIP>(cmd, chunk_cs, d, 0,
+                               d->control + TU_MESH_COMPUTE_CB_DRAW * 4);
+   uint32_t params[4] = {};
+   params[TU_MESH_COMPUTE_SETUP_CONTROL] = d->control;
+   params[TU_MESH_COMPUTE_SETUP_CONTROL + 1] = d->control >> 32;
+   struct tu_dispatch_info info = {};
+   info.blocks[0] = info.blocks[1] = info.blocks[2] = 1;
+   tu_mesh_compute_dispatch<CHIP>(
+      cmd, chunk_cs, cmd->device->mesh_compute_setup[TU_MESH_COMPUTE_SETUP_ADVANCE],
+      false, params, ARRAY_SIZE(params), &info);
+   tu_cs_end(chunk_cs);
 
-      tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
-      tu_cs_emit_qw(cs, d->control + (TU_MESH_COMPUTE_CB_CHUNK_FLAGS + k) * 4);
-      tu_cs_emit_qw(cs, d->zero);
-      tu_cs_emit(cs, 0);
-      uint32_t *dwords = cs->cur;
-      tu_cs_emit(cs, 0);
-
-      uint32_t *start = cs->cur;
-      tu_mesh_compute_chunk<CHIP>(cmd, cs, d, draw_id, k, k * d->chunk, 0,
-                                  d->control +
-                                     (TU_MESH_COMPUTE_CB_DRAW + 4 * k) * 4);
-      assert(cs->cur - start <= max_dwords);
-      *dwords = cs->cur - start;
+   if (chunk_cs->status != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, chunk_cs->status);
+      return;
    }
-}
 
-static uint32_t
-tu_mesh_compute_gpu_capacity(const struct tu_mesh_compute_layout *l)
-{
-   if (!l->has_task)
-      return 0;
-   uint32_t capacity = TU_MESH_COMPUTE_TASK_BUDGET / (16 + l->payload_stride);
-   return MAX2(capacity, 2) - 1;
+   /* A clear flag skips the remaining chunks at once. */
+   const uint32_t entries = chunk_cs->entry_count - first_entry;
+   const uint32_t block = 7 + 4 * entries;
+   const uint32_t n = TU_MESH_COMPUTE_MAX_CHUNKS;
+   tu_cs_reserve(cs, n * block);
+   if (cs->status != VK_SUCCESS)
+      return;
+
+   for (uint32_t k = 0; k < n; k++) {
+      tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
+      tu_cs_emit_qw(cs, d->control + TU_MESH_COMPUTE_CB_FLAG * 4);
+      tu_cs_emit_qw(cs, d->zero);
+      tu_cs_emit(cs, 1);
+      tu_cs_emit(cs, 4 * entries + (n - 1 - k) * block);
+      for (uint32_t e = first_entry; e < chunk_cs->entry_count; e++)
+         tu_cs_emit_ib(cs, &chunk_cs->entries[e]);
+   }
 }
 
 template <chip CHIP>
@@ -12056,23 +12085,26 @@ tu_mesh_compute_draw_direct(struct tu_cmd_buffer *cmd, uint32_t x, uint32_t y,
    struct tu_mesh_compute_draw d;
 
    if (!l->has_task) {
-      if (!tu_mesh_compute_draw_begin<CHIP>(cmd, cs, &d, 0,
-                                            MIN2(total, chunk)))
-         return;
-
-      tu_mesh_compute_barrier<CHIP>(cmd, cs);
-      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 5);
-      tu_cs_emit_qw(cs, d.control + TU_MESH_COMPUTE_CB_GRID * 4);
-      tu_cs_emit(cs, x);
-      tu_cs_emit(cs, y);
-      tu_cs_emit(cs, z);
-      tu_mesh_compute_barrier<CHIP>(cmd, cs);
-
       uint64_t draw_args;
       uint32_t *args = tu6_alloc_draw_records(
          cmd, DIV_ROUND_UP(total, chunk), 4, &draw_args);
       if (!args)
          return;
+
+      if (!tu_mesh_compute_draw_begin<CHIP>(cmd, cs, &d, 1, 0,
+                                            MIN2(total, chunk)))
+         return;
+
+      tu_mesh_compute_barrier<CHIP>(cmd, cs);
+      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 6);
+      tu_cs_emit_qw(cs, d.draws);
+      tu_cs_emit(cs, x);
+      tu_cs_emit(cs, y);
+      tu_cs_emit(cs, z);
+      tu_cs_emit(cs, 0);
+      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+      tu_cs_emit_qw(cs, d.control + TU_MESH_COMPUTE_CB_DRAW_COUNT * 4);
+      tu_cs_emit(cs, 1);
 
       for (uint64_t base = 0, k = 0; base < total; base += chunk, k++) {
          uint32_t count = MIN2(total - base, chunk);
@@ -12080,22 +12112,24 @@ tu_mesh_compute_draw_direct(struct tu_cmd_buffer *cmd, uint32_t x, uint32_t y,
          args[4 * k + 1] = 1;
          args[4 * k + 2] = 0;
          args[4 * k + 3] = 0;
-         tu_mesh_compute_chunk<CHIP>(cmd, cs, &d, 0, 0, base, count,
-                                     draw_args + k * 16);
+
+         tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+         tu_cs_emit_qw(cs, d.control + TU_MESH_COMPUTE_CB_BASE * 4);
+         tu_cs_emit(cs, base);
+         tu_mesh_compute_barrier<CHIP>(cmd, cs);
+
+         tu_mesh_compute_chunk<CHIP>(cmd, cs, &d, count, draw_args + k * 16);
       }
 
       tu_mesh_compute_draw_end<CHIP>(cmd, cs);
       return;
    }
 
-   /* Room for every task workgroup, up to a limit. */
-   const uint64_t max_capacity =
-      (256ull << 20) / (16 + l->payload_stride) - 1;
-   uint32_t capacity = MIN2(total, max_capacity);
+   uint32_t capacity = MIN2(total, tu_mesh_compute_task_capacity(l));
    if (capacity < total)
       tu_mesh_compute_report_overflow(cmd->device);
 
-   if (!tu_mesh_compute_draw_begin<CHIP>(cmd, cs, &d, capacity, chunk))
+   if (!tu_mesh_compute_draw_begin<CHIP>(cmd, cs, &d, 1, capacity, chunk))
       return;
 
    struct tu_cs_memory grid;
@@ -12110,14 +12144,12 @@ tu_mesh_compute_draw_direct(struct tu_cmd_buffer *cmd, uint32_t x, uint32_t y,
    grid.map[3] = 0;
 
    tu_mesh_compute_barrier<CHIP>(cmd, cs);
-
-   struct tu_dispatch_info info = {};
-   info.blocks[0] = x;
-   info.blocks[1] = y;
-   info.blocks[2] = z;
-   tu_mesh_compute_task_pass<CHIP>(cmd, cs, &d, 0, &info);
-   tu_mesh_compute_setup_pass<CHIP>(cmd, cs, &d, grid.iova, 0, 0);
-   tu_mesh_compute_gpu_chunks<CHIP>(cmd, cs, &d, 0);
+   tu_mesh_compute_setup_pass<CHIP>(cmd, cs, &d, TU_MESH_COMPUTE_SETUP_DRAWS_TASK,
+                                    grid.iova, 0, 0);
+   tu_mesh_compute_task_pass<CHIP>(cmd, cs, &d);
+   tu_mesh_compute_setup_pass<CHIP>(cmd, cs, &d, TU_MESH_COMPUTE_SETUP_TASKS,
+                                    0, 0, 0);
+   tu_mesh_compute_gpu_chunks<CHIP>(cmd, cs, &d);
 
    tu_mesh_compute_draw_end<CHIP>(cmd, cs);
 }
@@ -12134,58 +12166,30 @@ tu_mesh_compute_draw_indirect(struct tu_cmd_buffer *cmd, uint64_t iova,
       &cmd->state.shaders[MESA_SHADER_MESH]->mesh_compute;
    struct tu_mesh_compute_draw d;
 
-   if (!tu_mesh_compute_draw_begin<CHIP>(cmd, cs, &d,
-                                         tu_mesh_compute_gpu_capacity(l),
+   /* Past the maximum, the draw count reports the overflow on the GPU. */
+   if (!count_iova && draw_count > TU_MESH_COMPUTE_MAX_DRAWS)
+      tu_mesh_compute_report_overflow(cmd->device);
+   draw_count = MIN2(draw_count, TU_MESH_COMPUTE_MAX_DRAWS);
+
+   if (!tu_mesh_compute_draw_begin<CHIP>(cmd, cs, &d, draw_count,
+                                         tu_mesh_compute_task_capacity(l),
                                          tu_mesh_compute_chunk_size(l)))
       return;
 
-   struct tu_cs_memory always_one = {};
-   if (count_iova && d.task) {
-      VkResult result = tu_cs_alloc(&cmd->sub_cs, 1, 1, &always_one);
-      if (result != VK_SUCCESS) {
-         vk_command_buffer_set_error(&cmd->vk, result);
-         return;
-      }
-      *always_one.map = 0xffffffff;
-   }
-
    tu_mesh_compute_barrier<CHIP>(cmd, cs);
-
-   for (uint32_t i = 0; i < draw_count; i++) {
-      uint64_t grid = iova + (uint64_t) i * stride;
-
-      if (d.task) {
-         struct tu_dispatch_info info = {};
-         info.indirect = grid;
-
-         if (count_iova) {
-            /* Skips the task pass when i is at or past the draw count. */
-            const uint32_t max_dwords =
-               tu_mesh_compute_pass_dwords(cmd, d.task);
-            tu_cs_reserve(cs, 7 + 1 + max_dwords);
-            if (cs->status != VK_SUCCESS)
-               return;
-            tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
-            tu_cs_emit_qw(cs, always_one.iova);
-            tu_cs_emit_qw(cs, count_iova);
-            tu_cs_emit(cs, i);
-            tu_cs_emit(cs, 1);
-            tu_cs_reserve(cs, 1);
-            uint32_t *nop = cs->cur;
-            tu_cs_emit(cs, 0);
-
-            uint32_t *start = cs->cur;
-            tu_mesh_compute_task_pass<CHIP>(cmd, cs, &d, i, &info);
-            assert(cs->cur - start <= max_dwords);
-            *nop = pm4_pkt7_hdr(CP_NOP, cs->cur - start);
-         } else {
-            tu_mesh_compute_task_pass<CHIP>(cmd, cs, &d, i, &info);
-         }
-      }
-
-      tu_mesh_compute_setup_pass<CHIP>(cmd, cs, &d, grid, i, count_iova);
-      tu_mesh_compute_gpu_chunks<CHIP>(cmd, cs, &d, i);
+   if (d.task) {
+      tu_mesh_compute_setup_pass<CHIP>(cmd, cs, &d,
+                                       TU_MESH_COMPUTE_SETUP_DRAWS_TASK,
+                                       iova, stride, count_iova);
+      tu_mesh_compute_task_pass<CHIP>(cmd, cs, &d);
+      tu_mesh_compute_setup_pass<CHIP>(cmd, cs, &d, TU_MESH_COMPUTE_SETUP_TASKS,
+                                       0, 0, 0);
+   } else {
+      tu_mesh_compute_setup_pass<CHIP>(cmd, cs, &d,
+                                       TU_MESH_COMPUTE_SETUP_DRAWS_MESH,
+                                       iova, stride, count_iova);
    }
+   tu_mesh_compute_gpu_chunks<CHIP>(cmd, cs, &d);
 
    tu_mesh_compute_draw_end<CHIP>(cmd, cs);
 }

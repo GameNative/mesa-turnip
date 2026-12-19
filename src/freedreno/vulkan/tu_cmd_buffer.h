@@ -751,6 +751,8 @@ struct tu_cmd_buffer
     * use.
     */
    struct util_dynarray mesh_compute_arenas;
+   /* Chunk command streams of compute mesh draws, called from draw_cs. */
+   struct tu_cs mesh_compute_cs;
 
    VkCommandBufferUsageFlags usage_flags;
 

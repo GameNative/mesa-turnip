@@ -4214,6 +4214,7 @@ tu_compile_shaders(struct tu_device *device,
             .payload_to_shared_for_small_types = true,
          };
          NIR_PASS(_, task, nir_lower_task_shader, task_options);
+         NIR_PASS(_, task, nir_lower_compute_system_values, NULL);
          NIR_PASS(_, task, tu_nir_lower_task_compute, l->payload_stride);
          NIR_PASS(_, task, nir_lower_compute_system_values, NULL);
          NIR_PASS(_, task, nir_opt_idiv_const, 8);
@@ -4469,15 +4470,13 @@ tu_empty_fs_create(struct tu_device *dev, struct tu_shader **shader,
    return tu_upload_shader(dev, *shader);
 }
 
-/* The setup pass of the compute mesh path, with and without a task
- * shader.
- */
+/* The driver-built shaders of the compute mesh path. */
 static VkResult
 tu_mesh_compute_setup_create(struct tu_device *dev, struct tu_shader **shader,
-                             bool has_task)
+                             enum tu_mesh_compute_setup kind)
 {
    nir_shader *nir = tu_mesh_compute_build_setup(
-      ir3_get_compiler_options(dev->compiler), has_task);
+      ir3_get_compiler_options(dev->compiler), kind);
 
    struct ir3_const_allocations const_allocs = {};
    const_allocs.max_const_offset_vec4 = TU_MESH_COMPUTE_CONST_VEC4;
@@ -4542,10 +4541,12 @@ tu_init_empty_shaders(struct tu_device *dev)
    if (result != VK_SUCCESS)
       goto out;
 
+   static_assert(ARRAY_SIZE(dev->mesh_compute_setup) ==
+                 TU_MESH_COMPUTE_SETUP_COUNT_KINDS, "");
    if (dev->physical_device->mesh_shader_mode == TU_MESH_SHADER_COMPUTE) {
       for (unsigned i = 0; i < ARRAY_SIZE(dev->mesh_compute_setup); i++) {
          result = tu_mesh_compute_setup_create(dev, &dev->mesh_compute_setup[i],
-                                               i == 1);
+                                               (enum tu_mesh_compute_setup) i);
          if (result != VK_SUCCESS)
             goto out;
       }
