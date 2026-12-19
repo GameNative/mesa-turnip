@@ -149,6 +149,18 @@
 #define TU_MESH_COMPUTE_CB_BASE 16
 #define TU_MESH_COMPUTE_CB_CHUNK 17
 #define TU_MESH_COMPUTE_CB_VERTS_PER_WG 18
+/* Set by the passes that ran with this control block, for TU_DEBUG=meshdump:
+ * the draw setup, the task pass, the task setup, the base + 1 of the last
+ * mesh chunk and the number of advances.
+ */
+#define TU_MESH_COMPUTE_CB_TRACE_DRAWS 19
+#define TU_MESH_COMPUTE_CB_TRACE_TASK 20
+#define TU_MESH_COMPUTE_CB_TRACE_TASKS 21
+#define TU_MESH_COMPUTE_CB_TRACE_MESH 22
+#define TU_MESH_COMPUTE_CB_TRACE_ADVANCE 23
+/* Arena offsets of the launch records and the payloads. */
+#define TU_MESH_COMPUTE_CB_RECORDS_OFFSET 24
+#define TU_MESH_COMPUTE_CB_PAYLOAD_OFFSET 25
 #define TU_MESH_COMPUTE_CB_DWORDS 32
 
 /* Kinds of driver-built shaders. */

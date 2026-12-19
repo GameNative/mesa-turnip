@@ -480,6 +480,11 @@ tu_nir_lower_task_compute(nir_shader *task, unsigned payload_stride)
       store_u32(&b, state.launch.draw_id,
                 const_ptr(&b, TU_MESH_COMPUTE_TASK_DRAW_IDS),
                 nir_imul_imm(&b, state.launch.index, 4), 0x1);
+      nir_push_if(&b, nir_ieq_imm(&b, state.launch.index, 0));
+      store_u32(&b, nir_imm_int(&b, 1),
+                const_ptr(&b, TU_MESH_COMPUTE_TASK_CONTROL),
+                nir_imm_int(&b, TU_MESH_COMPUTE_CB_TRACE_TASK * 4), 0x1);
+      nir_pop_if(&b, NULL);
       nir_pop_if(&b, NULL);
 
       b.cursor = nir_cf_reinsert(&body, b.cursor);
@@ -546,6 +551,10 @@ emit_mesh_prologue(nir_builder *b, struct mesh_state *s)
    nir_push_if(b, is_first_invocation(b));
    store_u32(b, nir_imm_zero(b, 2, 32), s->slot_base,
              nir_imm_int(b, l->counts_offset), 0x3);
+   nir_push_if(b, nir_ieq_imm(b, local, 0));
+   store_u32(b, nir_iadd_imm(b, g, 1), control,
+             nir_imm_int(b, TU_MESH_COMPUTE_CB_TRACE_MESH * 4), 0x1);
+   nir_pop_if(b, NULL);
    nir_pop_if(b, NULL);
 }
 
@@ -999,6 +1008,7 @@ tu_mesh_compute_build_setup(const nir_shader_compiler_options *options,
       nir_def *total = scan_records(&b, records, n, true);
 
       nir_push_if(&b, is_first_invocation(&b));
+      store_control(&b, control, TU_MESH_COMPUTE_CB_TRACE_DRAWS, nir_imm_int(&b, 1));
       set_overflow(&b, nir_ult(&b, max_draws, count));
       store_control(&b, control, TU_MESH_COMPUTE_CB_DRAW_COUNT, n);
       if (kind == TU_MESH_COMPUTE_SETUP_DRAWS_TASK) {
@@ -1022,6 +1032,7 @@ tu_mesh_compute_build_setup(const nir_shader_compiler_options *options,
       nir_def *total = scan_records(&b, records, n, false);
 
       nir_push_if(&b, is_first_invocation(&b));
+      store_control(&b, control, TU_MESH_COMPUTE_CB_TRACE_TASKS, nir_imm_int(&b, 1));
       store_mesh_total(&b, control, total);
       nir_pop_if(&b, NULL);
       break;
@@ -1032,6 +1043,9 @@ tu_mesh_compute_build_setup(const nir_shader_compiler_options *options,
                                control_dword(&b, control, TU_MESH_COMPUTE_CB_CHUNK));
       store_chunk(&b, control, base,
                   control_dword(&b, control, TU_MESH_COMPUTE_CB_MESH_TOTAL));
+      store_control(&b, control, TU_MESH_COMPUTE_CB_TRACE_ADVANCE,
+                    nir_iadd_imm(&b, control_dword(&b, control,
+                                                   TU_MESH_COMPUTE_CB_TRACE_ADVANCE), 1));
       break;
    }
 

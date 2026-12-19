@@ -11598,6 +11598,56 @@ tu_mesh_compute_report_overflow(struct tu_device *dev)
    }
 }
 
+/* Logs what the last mesh call that used the arena left in it. */
+static void
+tu_mesh_compute_dump_arena(const struct tu_bo *bo)
+{
+   const uint32_t *map = (const uint32_t *) bo->map;
+   const uint32_t *cb = map + 16;
+   const uint32_t *draws = map + 48;
+
+   mesa_logi("tu meshdump: arena 0x%" PRIx64 " size %" PRIu64 " overflow %u",
+             bo->iova, bo->size, map[0]);
+   mesa_logi("tu meshdump: mesh total %u, tasks %u, draws %u, flag %u, "
+             "base %u, chunk %u, verts per workgroup %u",
+             cb[TU_MESH_COMPUTE_CB_MESH_TOTAL], cb[TU_MESH_COMPUTE_CB_TASK_COUNT],
+             cb[TU_MESH_COMPUTE_CB_DRAW_COUNT], cb[TU_MESH_COMPUTE_CB_FLAG],
+             cb[TU_MESH_COMPUTE_CB_BASE], cb[TU_MESH_COMPUTE_CB_CHUNK],
+             cb[TU_MESH_COMPUTE_CB_VERTS_PER_WG]);
+   const uint32_t *t = cb + TU_MESH_COMPUTE_CB_TASK_DISPATCH;
+   const uint32_t *m = cb + TU_MESH_COMPUTE_CB_DISPATCH;
+   const uint32_t *v = cb + TU_MESH_COMPUTE_CB_DRAW;
+   mesa_logi("tu meshdump: task dispatch %u %u %u, mesh dispatch %u %u %u, "
+             "draw %u %u %u %u",
+             t[0], t[1], t[2], m[0], m[1], m[2], v[0], v[1], v[2], v[3]);
+   mesa_logi("tu meshdump: ran draw setup %u, task %u, task setup %u, "
+             "last mesh chunk base + 1 %u, advances %u",
+             cb[TU_MESH_COMPUTE_CB_TRACE_DRAWS], cb[TU_MESH_COMPUTE_CB_TRACE_TASK],
+             cb[TU_MESH_COMPUTE_CB_TRACE_TASKS], cb[TU_MESH_COMPUTE_CB_TRACE_MESH],
+             cb[TU_MESH_COMPUTE_CB_TRACE_ADVANCE]);
+   for (unsigned i = 0; i < MIN2(cb[TU_MESH_COMPUTE_CB_DRAW_COUNT], 4); i++) {
+      mesa_logi("tu meshdump: draw %u: %u %u %u prefix %u", i,
+                draws[4 * i], draws[4 * i + 1], draws[4 * i + 2],
+                draws[4 * i + 3]);
+   }
+
+   const uint64_t records_offset = cb[TU_MESH_COMPUTE_CB_RECORDS_OFFSET];
+   const uint64_t payload_offset = cb[TU_MESH_COMPUTE_CB_PAYLOAD_OFFSET];
+   if (!cb[TU_MESH_COMPUTE_CB_TASK_COUNT] || payload_offset + 32 > bo->size)
+      return;
+   const uint32_t *records = map + records_offset / 4;
+   for (unsigned i = 0; i < MIN2(cb[TU_MESH_COMPUTE_CB_TASK_COUNT], 4); i++) {
+      mesa_logi("tu meshdump: task %u launches %u %u %u, count %u, prefix %u",
+                i, records[4 * i], records[4 * i + 1], records[4 * i + 2],
+                records[4 * i + 0] * records[4 * i + 1] * records[4 * i + 2],
+                records[4 * i + 3]);
+   }
+   const uint32_t *payload = map + payload_offset / 4;
+   mesa_logi("tu meshdump: payload 0: %08x %08x %08x %08x %08x %08x %08x %08x",
+             payload[0], payload[1], payload[2], payload[3], payload[4],
+             payload[5], payload[6], payload[7]);
+}
+
 /* Called when the command buffer is reset or destroyed. keep_last keeps
  * the largest arena, the last one, for the next recording.
  */
@@ -11608,6 +11658,13 @@ tu_mesh_compute_free_arenas(struct tu_cmd_buffer *cmd, bool keep_last)
    if (keep_last &&
        util_dynarray_num_elements(&cmd->mesh_compute_arenas, struct tu_bo *))
       last = util_dynarray_pop(&cmd->mesh_compute_arenas, struct tu_bo *);
+
+   if (TU_DEBUG(MESH_DUMP)) {
+      if (last)
+         tu_mesh_compute_dump_arena(last);
+      util_dynarray_foreach (&cmd->mesh_compute_arenas, struct tu_bo *, bo)
+         tu_mesh_compute_dump_arena(*bo);
+   }
 
    util_dynarray_foreach (&cmd->mesh_compute_arenas, struct tu_bo *, bo) {
       if (*(volatile uint32_t *) (*bo)->map)
@@ -11793,10 +11850,17 @@ tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
     * the earlier work on the arena is done.
     */
    tu_mesh_compute_barrier<CHIP>(cmd, cs);
-   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+   static_assert(TU_MESH_COMPUTE_CB_PAYLOAD_OFFSET - TU_MESH_COMPUTE_CB_CHUNK == 8,
+                 "control block layout");
+   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 2 + 9);
    tu_cs_emit_qw(cs, d->control + TU_MESH_COMPUTE_CB_CHUNK * 4);
    tu_cs_emit(cs, d->chunk);
    tu_cs_emit(cs, d->verts_per_wg);
+   for (unsigned i = TU_MESH_COMPUTE_CB_TRACE_DRAWS;
+        i <= TU_MESH_COMPUTE_CB_TRACE_ADVANCE; i++)
+      tu_cs_emit(cs, 0);
+   tu_cs_emit(cs, d->records - d->overflow);
+   tu_cs_emit(cs, d->payload - d->overflow);
    tu_mesh_compute_barrier<CHIP>(cmd, cs);
 
    return true;

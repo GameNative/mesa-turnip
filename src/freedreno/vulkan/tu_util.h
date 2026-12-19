@@ -91,6 +91,7 @@ enum tu_debug_flags : uint64_t
    TU_DEBUG_COPY_INDIRECT            = BITFIELD64_BIT(55),
    TU_DEBUG_MAINT10                  = BITFIELD64_BIT(56),
    TU_DEBUG_COMPUTE_MESH             = BITFIELD64_BIT(57),
+   TU_DEBUG_MESH_DUMP                = BITFIELD64_BIT(58),
 };
 
 struct tu_env {
