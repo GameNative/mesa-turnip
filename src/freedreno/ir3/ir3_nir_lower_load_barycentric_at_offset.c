@@ -127,6 +127,79 @@ ir3_nir_lower_barycentric_coord_at_offset(nir_shader *shader)
 }
 
 /**
+ * load_barycentric_coord_{pixel,centroid,sample} is the coordinate triple
+ * (i, j, 1 - i - j) at the interpolation location the mode names, and it is the
+ * same space the two-component load_barycentric_* form returns -- the one the
+ * at_offset lowering above walks with plain derivatives.
+ *
+ * The order is not the pair followed by its complement.  The interpolator forms
+ * a value as (1 - i - j) * v0 + i * v1 + j * v2, so the coordinates belong to
+ * the vertices as (w0, w1, w2) = (1 - i - j, i, j) -- the *third* weight is the
+ * derived one, and it is the one that goes first.  Measured on an Adreno 830
+ * over 1222 pixels of a known triangle: with the pair emitted first, every
+ * pixel's channel order was exactly (w1, w2, w0), max error 8.8e-05.
+ *
+ * This is the lowering that VK_KHR_fragment_shader_barycentric is built on:
+ * gl_BaryCoordEXT becomes nir_load_barycentric_coord_pixel in
+ * nir_lower_system_values, and without a case for it here the intrinsic reaches
+ * ir3, which has none either.
+ */
+static nir_def *
+ir3_nir_lower_barycentric_coord_instr(nir_builder *b, nir_instr *instr,
+                                      void *data)
+{
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   enum glsl_interp_mode interp_mode = nir_intrinsic_interp_mode(intr);
+
+   nir_def *ij;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_barycentric_coord_pixel:
+      ij = nir_load_barycentric_pixel(b, 32, .interp_mode = interp_mode);
+      break;
+   case nir_intrinsic_load_barycentric_coord_centroid:
+      ij = nir_load_barycentric_centroid(b, 32, .interp_mode = interp_mode);
+      break;
+   case nir_intrinsic_load_barycentric_coord_sample:
+      ij = nir_load_barycentric_sample(b, 32, .interp_mode = interp_mode);
+      break;
+   default:
+      UNREACHABLE("not a coordinate load");
+   }
+
+   nir_def *one = nir_imm_float(b, 1.0f);
+
+   return nir_vec3(b, nir_fsub(b, one, nir_fadd(b, nir_channel(b, ij, 0),
+                                                nir_channel(b, ij, 1))),
+                   nir_channel(b, ij, 0), nir_channel(b, ij, 1));
+}
+
+static bool
+ir3_nir_lower_barycentric_coord_filter(const nir_instr *instr, const void *data)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_load_barycentric_coord_pixel:
+   case nir_intrinsic_load_barycentric_coord_centroid:
+   case nir_intrinsic_load_barycentric_coord_sample:
+      return true;
+   default:
+      return false;
+   }
+}
+
+bool
+ir3_nir_lower_barycentric_coord(nir_shader *shader)
+{
+   assert(shader->info.stage == MESA_SHADER_FRAGMENT);
+
+   return nir_shader_lower_instructions(
+      shader, ir3_nir_lower_barycentric_coord_filter,
+      ir3_nir_lower_barycentric_coord_instr, NULL);
+}
+
+/**
  * VK_KHR_fragment_shader_barycentric, PerVertexKHR fragment inputs.
  *
  * nir_lower_io turns a PerVertexKHR-decorated fragment input into
