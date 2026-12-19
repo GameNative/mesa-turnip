@@ -92,6 +92,9 @@ enum tu_debug_flags : uint64_t
    TU_DEBUG_MAINT10                  = BITFIELD64_BIT(56),
    TU_DEBUG_COMPUTE_MESH             = BITFIELD64_BIT(57),
    TU_DEBUG_MESH_DUMP                = BITFIELD64_BIT(58),
+   TU_DEBUG_RESOLVE_SKIP             = BITFIELD64_BIT(59),
+   TU_DEBUG_PUSH_CONST_DEDUP         = BITFIELD64_BIT(60),
+   TU_DEBUG_QUERY_SLEEP              = BITFIELD64_BIT(61),
 };
 
 struct tu_env {

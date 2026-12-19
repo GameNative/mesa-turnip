@@ -2239,7 +2239,20 @@ tu6_emit_sysmem_resolves(struct tu_cmd_buffer *cmd,
                          struct tu_cs *cs,
                          const struct tu_subpass *subpass)
 {
-   if (subpass->resolve_attachments) {
+   /* Dynamic rendering always has a resolve list, with every entry unused
+    * when nothing is resolved. With TU_DEBUG=resolveskip, skip the flush and
+    * wait then, as for a render pass without resolve attachments.
+    */
+   bool any_resolve = false;
+   for (unsigned i = 0; subpass->resolve_attachments && i < subpass->resolve_count; i++) {
+      if (subpass->resolve_attachments[i].attachment != VK_ATTACHMENT_UNUSED) {
+         any_resolve = true;
+         break;
+      }
+   }
+
+   if (subpass->resolve_attachments &&
+       (any_resolve || !TU_DEBUG(RESOLVE_SKIP))) {
       /* From the documentation for vkCmdNextSubpass, section 7.4 "Render Pass
        * Commands":
        *

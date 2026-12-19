@@ -74,6 +74,9 @@ static const struct debug_control tu_debug_options[] = {
    { "dsresolve", TU_DEBUG_DS_RESOLVE },
    { "copyindirect", TU_DEBUG_COPY_INDIRECT },
    { "maint10", TU_DEBUG_MAINT10 },
+   { "resolveskip", TU_DEBUG_RESOLVE_SKIP },
+   { "pushconstdedup", TU_DEBUG_PUSH_CONST_DEDUP },
+   { "querysleep", TU_DEBUG_QUERY_SLEEP },
    { NULL, 0 }
 };
 
@@ -90,7 +93,8 @@ const uint64_t tu_runtime_debug_flags =
    TU_DEBUG_RAST_ORDER | TU_DEBUG_UNALIGNED_STORE |
    TU_DEBUG_LOG_SKIP_GMEM_OPS | TU_DEBUG_3D_LOAD | TU_DEBUG_FDM |
    TU_DEBUG_NO_CONCURRENT_RESOLVES | TU_DEBUG_NO_CONCURRENT_UNRESOLVES |
-   TU_DEBUG_NO_BIN_MERGING;
+   TU_DEBUG_NO_BIN_MERGING | TU_DEBUG_RESOLVE_SKIP |
+   TU_DEBUG_PUSH_CONST_DEDUP | TU_DEBUG_QUERY_SLEEP;
 
 os_file_notifier_t tu_debug_notifier;
 struct tu_env tu_env;
