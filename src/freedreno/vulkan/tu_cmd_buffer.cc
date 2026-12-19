@@ -11731,7 +11731,7 @@ tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
       cmd->device->physical_device->info->props.load_shader_consts_via_preamble;
    struct tu_cs vs_cs;
    d->vs_params = tu_cs_draw_state(&cmd->sub_cs, &vs_cs,
-                                   (invalidate ? 2 : 0) + 3 + 4 * units);
+                                   (invalidate ? 2 : 0) + 4 + 4 * units);
    if (invalidate)
       tu_cs_emit_regs(&vs_cs, SP_UPDATE_CNTL(CHIP, .vs_state = true));
    tu_cs_emit_pkt7(&vs_cs, CP_LOAD_STATE6_GEOM, 3 + 4 * units);
@@ -11804,6 +11804,7 @@ tu_mesh_compute_dispatch(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
 
    /* The program state is copied: the draw CS may not call other IBs. */
+   tu_cs_reserve(cs, shader->state.size);
    tu_cs_emit_array(cs, shader->state_map, shader->state.size);
 
    if (api_shader) {
@@ -12165,6 +12166,7 @@ tu_mesh_compute_draw_indirect(struct tu_cmd_buffer *cmd, uint64_t iova,
             tu_cs_emit_qw(cs, count_iova);
             tu_cs_emit(cs, i);
             tu_cs_emit(cs, 1);
+            tu_cs_reserve(cs, 1);
             uint32_t *nop = cs->cur;
             tu_cs_emit(cs, 0);
 
