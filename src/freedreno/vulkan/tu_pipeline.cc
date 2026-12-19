@@ -3236,7 +3236,8 @@ tu_fs_allows_coarse_shading(const struct ir3_shader_variant *fs,
    return fs && shader && !fs->empty && !fs->fragcoord_compmask &&
           !fs->sample_shading && !fs->post_depth_coverage &&
           !fs->writes_pos && !fs->writes_smask && !fs->writes_stencilref &&
-          !fs->no_earlyz && !fs->has_kill && !fs->reads_shading_rate &&
+          !fs->no_earlyz && fs->has_no_side_effects && !fs->has_kill &&
+          !fs->reads_shading_rate &&
           !shader->fs.uses_interlock;
 }
 
