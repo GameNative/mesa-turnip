@@ -725,6 +725,13 @@ struct tu_cmd_state
    uint32_t total_renderpasses;
    uint32_t total_dispatches;
 
+   /* End of the last dispatch in cs, and whether every write recorded
+    * before that dispatch other than through UCHE had been cleaned and
+    * invalidated by the time it started.
+    */
+   const uint32_t *dispatch_chain_end;
+   bool dispatch_chain_ok;
+
    unsigned tile_render_pass_count;
    bool renderpass_cb_disabled;
 };

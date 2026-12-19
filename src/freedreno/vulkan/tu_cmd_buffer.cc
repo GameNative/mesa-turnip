@@ -11342,6 +11342,12 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
    struct tu_cs *cs = &cmd->cs;
    struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
 
+   /* A dispatch continues a chain when nothing was emitted since the
+    * previous one ended, or starts one when its own flush cleans the CCU,
+    * drains CP writes and invalidates UCHE after waiting for idle.
+    */
+   const bool chain_contiguous = cs->cur == cmd->state.dispatch_chain_end;
+
    bool emit_instrlen_workaround =
       shader->variant->instrlen >
       cmd->device->physical_device->info->props.instr_cache_size;
@@ -11377,6 +11383,18 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
    }
 
    cmd->device->autotune->emit_reset_rp_hash_draw_state(cmd, cs);
+
+   const BITMASK_ENUM(tu_cmd_flush_bits) chain_flushes =
+      cmd->state.cache.flush_bits;
+   cmd->state.dispatch_chain_ok =
+      (chain_contiguous && cmd->state.dispatch_chain_ok) ||
+      ((chain_flushes & (TU_CMD_FLAG_CCU_CLEAN_COLOR |
+                         TU_CMD_FLAG_CCU_INVALIDATE_COLOR)) &&
+       (chain_flushes & (TU_CMD_FLAG_CCU_CLEAN_DEPTH |
+                         TU_CMD_FLAG_CCU_INVALIDATE_DEPTH)) &&
+       (chain_flushes & TU_CMD_FLAG_CACHE_INVALIDATE) &&
+       (chain_flushes & TU_CMD_FLAG_WAIT_MEM_WRITES) &&
+       (chain_flushes & TU_CMD_FLAG_WAIT_FOR_IDLE));
 
    /* TODO: We could probably flush less if we add a compute_flush_bits
     * bitfield.
@@ -11607,6 +11625,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
    }
 
    cmd->state.total_dispatches++;
+   cmd->state.dispatch_chain_end = cs->cur;
 }
 
 template <chip CHIP>
@@ -12822,6 +12841,19 @@ tu_barrier(struct tu_cmd_buffer *cmd,
 
    if (cmd->state.pass && (dst_flags & TU_ACCESS_UCHE_READ_GMEM))
       cmd->state.rp.input_attachment_read_barrier = true;
+
+   /* Between dispatches of a chain, the only writes not yet made available
+    * are the dispatches' own, which go through UCHE. Earlier writes were
+    * cleaned and invalidated before the chain started. So a coarse barrier
+    * here only needs what a UCHE write source needs. Cache-aliasing writes
+    * from layout transitions are kept.
+    */
+   if (TU_DEBUG(DISPATCH_CHAIN) && !cmd->state.pass &&
+       cmd->state.dispatch_chain_ok &&
+       cmd->cs.cur == cmd->state.dispatch_chain_end) {
+      src_flags &= ~(TU_ACCESS_CCU_COLOR_WRITE | TU_ACCESS_CCU_DEPTH_WRITE |
+                     TU_ACCESS_SYSMEM_WRITE | TU_ACCESS_CP_WRITE);
+   }
 
    TU_CALLX(cmd->device, tu_flush_for_access)(cmd->device, cache, src_flags,
                                               dst_flags);
