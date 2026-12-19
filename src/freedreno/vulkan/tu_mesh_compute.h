@@ -128,15 +128,6 @@
 #define TU_MESH_COMPUTE_MESH_DRAW_IDS 8
 
 #define TU_MESH_COMPUTE_VS_ARENA 0
-/* Test switches of the vertex stage, TU_MESH_COMPUTE_VS_DEGENERATE_CULLED
- * and so on.
- */
-#define TU_MESH_COMPUTE_VS_FLAGS 2
-
-/* Primitives that are not drawn become zero-area triangles at a vertex of
- * their workgroup instead of being clipped away.
- */
-#define TU_MESH_COMPUTE_VS_DEGENERATE_CULLED (1u << 0)
 
 #define TU_MESH_COMPUTE_SETUP_CONTROL 0
 #define TU_MESH_COMPUTE_SETUP_RECORDS 2

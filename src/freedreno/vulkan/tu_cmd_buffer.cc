@@ -11679,12 +11679,6 @@ struct tu_mesh_compute_draw {
    uint32_t verts_per_wg;
    uint32_t initiator;
    struct tu_draw_state vs_params;
-   /* TU_MESH_COMPUTE_VS_* switches of the vertex stage. */
-   uint32_t vs_flags;
-   /* Sets the graphics state again between the compute passes and the
-    * draw.
-    */
-   bool restore_state;
 };
 
 static void
@@ -12038,7 +12032,7 @@ tu_mesh_compute_vs_params_dwords(struct tu_cmd_buffer *cmd)
 template <chip CHIP>
 static void
 tu_mesh_compute_emit_vs_params(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
-                               uint64_t outputs, uint32_t flags)
+                               uint64_t outputs)
 {
    const unsigned units = tu_mesh_compute_vs_const_units(cmd);
    if (cmd->device->physical_device->info->props.load_shader_consts_via_preamble)
@@ -12052,8 +12046,7 @@ tu_mesh_compute_emit_vs_params(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_cs_emit(cs, 0);
    tu_cs_emit(cs, 0);
    tu_cs_emit_qw(cs, outputs);
-   tu_cs_emit(cs, flags);
-   for (unsigned i = 3; i < 4 * units; i++)
+   for (unsigned i = 2; i < 4 * units; i++)
       tu_cs_emit(cs, 0);
 }
 
@@ -12072,15 +12065,6 @@ tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    d->max_draws = max_draws;
    d->capacity = capacity;
    d->chunk = chunk;
-
-   /* Test-only switches, read when the draw is recorded: "degenerate" draws
-    * the primitives that are not drawn as zero-area triangles, "restore"
-    * sets the graphics state again right before each draw.
-    */
-   const char *test = getenv("TU_MESH_COMPUTE_TEST");
-   d->vs_flags = test && strstr(test, "degenerate")
-                    ? TU_MESH_COMPUTE_VS_DEGENERATE_CULLED : 0;
-   d->restore_state = test && strstr(test, "restore");
 
    cmd->state.rp.has_mesh = true;
 
@@ -12129,7 +12113,7 @@ tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    struct tu_cs vs_cs;
    d->vs_params = tu_cs_draw_state(&cmd->sub_cs, &vs_cs,
                                    tu_mesh_compute_vs_params_dwords(cmd));
-   tu_mesh_compute_emit_vs_params<CHIP>(cmd, &vs_cs, d->outputs, d->vs_flags);
+   tu_mesh_compute_emit_vs_params<CHIP>(cmd, &vs_cs, d->outputs);
    assert(vs_cs.cur == vs_cs.end);
 
    tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
@@ -12325,11 +12309,15 @@ tu_mesh_compute_chunk(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
 
    tu_set_render_mode<CHIP>(cs, {RM6_DIRECT_RENDER});
 
-   if (d->restore_state)
-      tu_mesh_compute_restore_state<CHIP>(cmd, cs, d);
+   /* On A8XX the draw states set before the compute passes run at their
+    * CP_EXEC_CS, and the passes leave the graphics state behind them
+    * unusable for the draw: wrong varyings, at times a hang. Set it all
+    * again.
+    */
+   tu_mesh_compute_restore_state<CHIP>(cmd, cs, d);
 
    /* The compute passes since the draw states ran may have dropped it. */
-   tu_mesh_compute_emit_vs_params<CHIP>(cmd, cs, d->outputs, d->vs_flags);
+   tu_mesh_compute_emit_vs_params<CHIP>(cmd, cs, d->outputs);
 
    tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 6);
    tu_cs_emit(cs, d->initiator);

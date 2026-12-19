@@ -777,8 +777,6 @@ tu_mesh_compute_build_vs(const nir_shader_compiler_options *options,
                             nir_u2u64(&b, nir_imul_imm(&b, wg,
                                                        l->workgroup_size)));
    nir_def *counts = load_u32(&b, slot, nir_imm_int(&b, l->counts_offset), 2);
-   nir_def *flags = nir_load_const_ir3(&b, 1, 32, nir_imm_int(&b, 0),
-                                       .base = TU_MESH_COMPUTE_VS_FLAGS);
    nir_def *valid = nir_ult(&b, prim, nir_channel(&b, counts, 1));
 
    nir_def *prim_base = nir_iadd_imm(&b, nir_imul_imm(&b, prim, l->prim_stride),
@@ -812,11 +810,7 @@ tu_mesh_compute_build_vs(const nir_shader_compiler_options *options,
                                 nir_iadd_imm(&b, vtx_base, l->vtx_off[s]),
                                 l->vtx_comps[s]);
       if (s == VARYING_SLOT_POS) {
-         nir_def *degenerate =
-            nir_iand(&b, nir_ine_imm(&b, nir_channel(&b, counts, 0), 0),
-                     nir_test_mask(&b, flags,
-                                   TU_MESH_COMPUTE_VS_DEGENERATE_CULLED));
-         value = nir_bcsel(&b, nir_ior(&b, valid, degenerate), value,
+         value = nir_bcsel(&b, valid, value,
                            nir_imm_vec4(&b, 0.0, 0.0, 0.0, -1.0));
       }
       store_vs_output(&b, value, s);
