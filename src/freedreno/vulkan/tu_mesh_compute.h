@@ -68,10 +68,16 @@
  * - 1), which are reserved for these stages already, and the vertex shader
  * through the same range reserved for it:
  *
- *    task:   c0.xy records, c0.zw payload, c1.xyz grid, c1.w draw id
+ *    task:   c0.xy records, c0.zw payload, c1.xyz grid, c1.w draw id,
+ *            c2.x record capacity
  *    mesh:   c0.xy control block, c0.z chunk base, c0.w draw id,
- *            c1.xy arena, c1.zw payload, c2.xy prefix sums
- *    vertex: c0.xy arena, c0.z primitives per workgroup
+ *            c1.xy arena, c1.zw payload, c2.xy launch records holding
+ *            prefix sums
+ *    vertex: c0.xy arena
+ *
+ * The launch records and payloads have room for a fixed number of task
+ * workgroups plus one spare slot. Task workgroups past that share the spare
+ * slot and their mesh workgroups are not drawn.
  *
  * The output arena is per command buffer, so concurrent submissions do not
  * share it. Its size bounds C. With counts known when recording the number
@@ -96,6 +102,7 @@
 #define TU_MESH_COMPUTE_TASK_PAYLOAD 2
 #define TU_MESH_COMPUTE_TASK_GRID 4
 #define TU_MESH_COMPUTE_TASK_DRAW_ID 7
+#define TU_MESH_COMPUTE_TASK_CAPACITY 8
 
 #define TU_MESH_COMPUTE_MESH_CONTROL 0
 #define TU_MESH_COMPUTE_MESH_CHUNK_BASE 2
@@ -125,6 +132,8 @@ struct tu_mesh_compute_layout {
    uint16_t max_vertices;
    uint16_t max_primitives;
    uint8_t verts_per_prim;
+   uint8_t clip_distance_array_size;
+   uint8_t cull_distance_array_size;
 
    uint32_t vtx_stride;
    uint32_t prim_stride;

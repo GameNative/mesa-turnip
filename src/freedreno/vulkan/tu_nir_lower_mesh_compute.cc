@@ -103,6 +103,8 @@ tu_mesh_compute_layout_init(const nir_shader *mesh, bool has_task,
    l->max_vertices = mesh->info.mesh.max_vertices_out;
    l->max_primitives = mesh->info.mesh.max_primitives_out;
    l->verts_per_prim = vertices_per_primitive(mesh);
+   l->clip_distance_array_size = mesh->info.clip_distance_array_size;
+   l->cull_distance_array_size = mesh->info.cull_distance_array_size;
    l->has_task = has_task;
 
    bool vtx_used[VARYING_SLOT_MAX] = {};
@@ -227,9 +229,15 @@ task_index(nir_builder *b)
                                       .base = TU_MESH_COMPUTE_TASK_GRID);
    nir_def *gx = nir_channel(b, grid, 0);
    nir_def *gy = nir_channel(b, grid, 1);
-   return nir_iadd(b, nir_channel(b, id, 0),
-                   nir_imul(b, gx, nir_iadd(b, nir_channel(b, id, 1),
-                                            nir_imul(b, gy, nir_channel(b, id, 2)))));
+   nir_def *t =
+      nir_iadd(b, nir_channel(b, id, 0),
+               nir_imul(b, gx, nir_iadd(b, nir_channel(b, id, 1),
+                                        nir_imul(b, gy, nir_channel(b, id, 2)))));
+
+   /* Workgroups past the capacity share the spare slot at the end, and
+    * what they launch is not drawn.
+    */
+   return nir_umin(b, t, const_dword(b, TU_MESH_COMPUTE_TASK_CAPACITY));
 }
 
 static nir_def *
@@ -312,7 +320,8 @@ lower_task_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 /* Runs after nir_lower_task_shader(), which leaves one launch at the end
- * of the shader and payload accesses with explicit offsets.
+ * of the shader and payload accesses with explicit offsets. Run
+ * nir_lower_compute_system_values() again afterwards.
  */
 bool
 tu_nir_lower_task_compute(nir_shader *task)
@@ -340,6 +349,7 @@ tu_nir_lower_task_compute(nir_shader *task)
 
 struct mesh_state {
    const struct tu_mesh_compute_layout *l;
+   const nir_instr *hw_workgroup_id;
    nir_def *slot_base;  /* arena address of this workgroup's slot */
    nir_def *workgroup_id;
    nir_def *num_workgroups;
@@ -381,7 +391,9 @@ emit_mesh_prologue(nir_builder *b, struct mesh_state *s)
 {
    const struct tu_mesh_compute_layout *l = s->l;
 
-   nir_def *local = nir_channel(b, nir_load_workgroup_id(b), 0);
+   nir_def *hw_id = nir_load_workgroup_id(b);
+   s->hw_workgroup_id = nir_def_instr(hw_id);
+   nir_def *local = nir_channel(b, hw_id, 0);
    nir_def *g = nir_iadd(b, const_dword(b, TU_MESH_COMPUTE_MESH_CHUNK_BASE),
                          local);
    nir_def *control = const_ptr(b, TU_MESH_COMPUTE_MESH_CONTROL);
@@ -482,6 +494,8 @@ lower_mesh_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_workgroup_id:
+      if (&intr->instr == s->hw_workgroup_id)
+         return false;
       nir_def_replace(&intr->def, s->workgroup_id);
       return true;
 
@@ -569,7 +583,8 @@ lower_mesh_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
 /* Runs on a mesh shader with lowered I/O after
  * nir_lower_compute_system_values(), so that every workgroup-dependent
- * value comes from load_workgroup_id and load_num_workgroups.
+ * value comes from load_workgroup_id and load_num_workgroups. Run
+ * nir_lower_compute_system_values() again afterwards.
  */
 bool
 tu_nir_lower_mesh_compute(nir_shader *mesh,
@@ -621,6 +636,8 @@ tu_mesh_compute_build_vs(const nir_shader_compiler_options *options,
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options,
                                                   "tu_mesh_compute_vs");
    b.shader->info.io_lowered = true;
+   b.shader->info.clip_distance_array_size = l->clip_distance_array_size;
+   b.shader->info.cull_distance_array_size = l->cull_distance_array_size;
 
    const unsigned V = l->verts_per_prim;
    const unsigned PV = l->max_primitives * V;
@@ -691,6 +708,7 @@ tu_mesh_compute_build_vs(const nir_shader_compiler_options *options,
    }
 
    nir_shader_gather_info(b.shader, b.impl);
+   nir_recompute_io_bases(b.shader, nir_var_shader_out);
    return b.shader;
 }
 
@@ -699,7 +717,8 @@ tu_mesh_compute_build_vs(const nir_shader_compiler_options *options,
  * exclusive prefix sums. Writes the control block.
  *
  *    c0.xy control block, c0.zw launch records, c1.xy grid,
- *    c1.z workgroups per chunk, c1.w vertices per workgroup
+ *    c1.z workgroups per chunk, c1.w vertices per workgroup,
+ *    c2.x launch record capacity
  */
 nir_shader *
 tu_mesh_compute_build_setup(const nir_shader_compiler_options *options,
@@ -721,8 +740,11 @@ tu_mesh_compute_build_setup(const nir_shader_compiler_options *options,
                                   nir_imul(&b, nir_channel(&b, grid, 1),
                                            nir_channel(&b, grid, 2)));
    nir_def *total;
+   nir_def *num_tasks = nir_imm_int(&b, 0);
 
    if (has_task) {
+      num_tasks = nir_umin(&b, grid_count, const_dword(&b, 8));
+
       nir_variable *sum = nir_local_variable_create(b.impl, glsl_uint_type(), "sum");
       nir_variable *i = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
       nir_store_var(&b, sum, nir_imm_int(&b, 0), 1);
@@ -731,7 +753,7 @@ tu_mesh_compute_build_setup(const nir_shader_compiler_options *options,
       nir_push_loop(&b);
       {
          nir_def *t = nir_load_var(&b, i);
-         nir_break_if(&b, nir_uge(&b, t, grid_count));
+         nir_break_if(&b, nir_uge(&b, t, num_tasks));
 
          nir_def *offset = nir_iadd_imm(&b, nir_imul_imm(&b, t, 16), 12);
          nir_def *count = load_u32(&b, records, offset, 1);
@@ -751,7 +773,7 @@ tu_mesh_compute_build_setup(const nir_shader_compiler_options *options,
       total = grid_count;
    }
 
-   store_u32(&b, nir_vec2(&b, total, grid_count), control,
+   store_u32(&b, nir_vec2(&b, total, num_tasks), control,
              nir_imm_int(&b, TU_MESH_COMPUTE_CB_TOTAL * 4), 0x3);
    store_u32(&b, grid, control, nir_imm_int(&b, TU_MESH_COMPUTE_CB_GRID * 4),
              0x7);
