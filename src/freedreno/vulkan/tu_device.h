@@ -164,6 +164,8 @@ struct tu_physical_device
    bool has_sparse_prr;
    /* Whether lazy allocations are supported. */
    bool has_lazy_bos;
+   /* tu_lod_bias, added to implicit-LOD fragment shader sampling. */
+   float fs_lod_bias;
    /* Whether allocations can be aligned. */
    bool has_iova_align;
    /* Whether the kernel can read the GPU timestamp. */

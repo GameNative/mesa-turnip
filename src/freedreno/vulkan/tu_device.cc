@@ -147,6 +147,8 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
    _mesa_blake3_update(&ctx, mesh_layout_salt, strlen(mesh_layout_salt));
    _mesa_blake3_update(&ctx, &device->mesh_shader_mode,
                        sizeof(device->mesh_shader_mode));
+   _mesa_blake3_update(&ctx, &device->fs_lod_bias,
+                       sizeof(device->fs_lod_bias));
    _mesa_blake3_final(&ctx, blake3);
 
    memcpy(uuid, blake3, VK_UUID_SIZE);
@@ -2102,6 +2104,7 @@ tu_physical_device_init(struct tu_physical_device *device,
    tu_physical_device_compiler_options_init(device, instance);
 
    device->mesh_shader_mode = tu_choose_mesh_shader_mode(device);
+   device->fs_lod_bias = instance->drirc.misc.sampler_lod_bias;
 
    if (tu_device_get_cache_uuid(device, device->cache_uuid)) {
       result = vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,

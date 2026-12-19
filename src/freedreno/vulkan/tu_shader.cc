@@ -1513,6 +1513,34 @@ shader_uses_push_consts(nir_shader *shader)
    return false;
 }
 
+/* Explicit LOD, gradient, fetch and shadow sampling keep their level, so
+ * mip chains read by level (depth pyramids, bloom) are not shifted.
+ */
+static bool
+tu_add_implicit_lod_bias(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if ((tex->op != nir_texop_tex && tex->op != nir_texop_txb) ||
+       tex->is_shadow ||
+       (tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
+        tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+        tex->sampler_dim != GLSL_SAMPLER_DIM_3D &&
+        tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE))
+      return false;
+
+   float bias = *(const float *) data;
+   b->cursor = nir_before_instr(&tex->instr);
+   int idx = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+   if (idx >= 0) {
+      nir_def *old = tex->src[idx].src.ssa;
+      nir_src_rewrite(&tex->src[idx].src,
+                      nir_fadd(b, old, nir_imm_floatN_t(b, bias, old->bit_size)));
+   } else {
+      nir_tex_instr_add_src(tex, nir_tex_src_bias, nir_imm_float(b, bias));
+      tex->op = nir_texop_txb;
+   }
+   return true;
+}
+
 static bool
 tu_lower_io(nir_shader *shader, struct tu_device *dev,
             struct tu_shader *tu_shader,
@@ -3834,6 +3862,12 @@ tu_shader_create(struct tu_device *dev,
       shader->mesh_compute = info->mesh_compute;
 
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       dev->physical_device->fs_lod_bias > 0.0f) {
+      NIR_PASS(_, nir, nir_shader_tex_pass, tu_add_implicit_lod_bias,
+               nir_metadata_control_flow, &dev->physical_device->fs_lod_bias);
+   }
 
    struct ir3_const_allocations const_allocs = {};
    NIR_PASS(_, nir, tu_lower_io, dev, shader, ir3_key, layout,
