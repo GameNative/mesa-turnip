@@ -166,6 +166,18 @@ if with_tests
     suite: ['freedreno'],
   )
 
+  test('ir3_half_subgroups_test',
+    executable(
+      'ir3_half_subgroups_test',
+      'tests/half_subgroups.c',
+      link_with: libfreedreno_ir3,
+      link_args: ld_args_build_id,
+      dependencies: [idep_mesautil, idep_nir],
+      include_directories: [inc_freedreno, inc_include, inc_src],
+    ),
+    suite: ['freedreno'],
+  )
+
   test('ir3_delay_test',
     executable(
       'ir3_delay_test',
