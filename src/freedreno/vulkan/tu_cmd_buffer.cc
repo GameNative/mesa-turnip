@@ -4648,7 +4648,7 @@ tu_create_cmd_buffer(struct vk_command_pool *pool,
 }
 
 static void
-tu_mesh_compute_free_arenas(struct tu_cmd_buffer *cmd);
+tu_mesh_compute_free_arenas(struct tu_cmd_buffer *cmd, bool keep_last);
 
 static void
 tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
@@ -4722,7 +4722,7 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd_buffer->vis_stream_bos);
    util_dynarray_fini(&cmd_buffer->vis_stream_cs_bos);
 
-   tu_mesh_compute_free_arenas(cmd_buffer);
+   tu_mesh_compute_free_arenas(cmd_buffer, false);
    util_dynarray_fini(&cmd_buffer->mesh_compute_arenas);
 
    vk_command_buffer_finish(&cmd_buffer->vk);
@@ -4731,7 +4731,7 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
 
 static void
 tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
-                    UNUSED VkCommandBufferResetFlags flags)
+                    VkCommandBufferResetFlags flags)
 {
    struct tu_cmd_buffer *cmd_buffer =
       container_of(vk_cmd_buffer, struct tu_cmd_buffer, vk);
@@ -4825,7 +4825,8 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    util_dynarray_clear(&cmd_buffer->vis_stream_bos);
    util_dynarray_clear(&cmd_buffer->vis_stream_cs_bos);
 
-   tu_mesh_compute_free_arenas(cmd_buffer);
+   tu_mesh_compute_free_arenas(
+      cmd_buffer, !(flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT));
 }
 
 const struct vk_command_buffer_ops tu_cmd_buffer_ops = {
@@ -11597,16 +11598,30 @@ tu_mesh_compute_report_overflow(struct tu_device *dev)
    }
 }
 
-/* Called when the command buffer is reset or destroyed. */
+/* Called when the command buffer is reset or destroyed. keep_last keeps
+ * the largest arena, the last one, for the next recording.
+ */
 static void
-tu_mesh_compute_free_arenas(struct tu_cmd_buffer *cmd)
+tu_mesh_compute_free_arenas(struct tu_cmd_buffer *cmd, bool keep_last)
 {
+   struct tu_bo *last = NULL;
+   if (keep_last &&
+       util_dynarray_num_elements(&cmd->mesh_compute_arenas, struct tu_bo *))
+      last = util_dynarray_pop(&cmd->mesh_compute_arenas, struct tu_bo *);
+
    util_dynarray_foreach (&cmd->mesh_compute_arenas, struct tu_bo *, bo) {
-      if ((*bo)->map && *(volatile uint32_t *) (*bo)->map)
+      if (*(volatile uint32_t *) (*bo)->map)
          tu_mesh_compute_report_overflow(cmd->device);
       tu_bo_finish(cmd->device, *bo);
    }
    util_dynarray_clear(&cmd->mesh_compute_arenas);
+
+   if (last) {
+      if (*(volatile uint32_t *) last->map)
+         tu_mesh_compute_report_overflow(cmd->device);
+      *(volatile uint32_t *) last->map = 0;
+      util_dynarray_append(&cmd->mesh_compute_arenas, last);
+   }
 }
 
 /* Task workgroups a call may run. */
