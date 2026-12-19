@@ -2326,9 +2326,12 @@ tu_pipeline_trim_cs(struct tu_device *dev, struct tu_pipeline *pipeline)
        pipeline->cs.status != VK_SUCCESS || !pipeline->bo.bo)
       return;
 
-   uint32_t *start = static_cast<uint32_t *>(tu_suballoc_bo_map(&pipeline->bo));
-   assert(pipeline->cs.cur >= start && pipeline->cs.cur <= pipeline->cs.end);
-   uint32_t used = (pipeline->cs.cur - start) * sizeof(uint32_t);
+   uint32_t used;
+   if (!tu_cs_suballoc_used_size(
+          &pipeline->cs,
+          static_cast<const uint32_t *>(tu_suballoc_bo_map(&pipeline->bo)),
+          pipeline->bo.size, &used))
+      return;
    pipeline->cs.end = pipeline->cs.cur;
 
    mtx_lock(&dev->pipeline_mutex);
