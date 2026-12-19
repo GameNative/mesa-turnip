@@ -65,8 +65,8 @@ struct ir3_compiler_options {
     */
    bool shuffle_uniform_probe;
 
-   /* Replace cube map directions without a defined face projection.
-    * Currently has no effect.
+   /* Replace cube map directions without a defined face projection on
+    * A8XX, see ir3_nir_sanitize_cube_coords().
     */
    bool sanitize_cube_coords;
 };

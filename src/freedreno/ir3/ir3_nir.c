@@ -817,6 +817,9 @@ ir3_finalize_nir(struct ir3_compiler *compiler,
    NIR_PASS(_, s, nir_lower_frexp);
    NIR_PASS(_, s, nir_lower_amul, ir3_glsl_type_size);
 
+   if (compiler->options.sanitize_cube_coords && compiler->gen >= 8)
+      OPT(s, ir3_nir_sanitize_cube_coords);
+
    OPT(s, nir_lower_tex, &tex_options);
    OPT(s, nir_lower_load_const_to_scalar);
 
