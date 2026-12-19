@@ -11732,6 +11732,46 @@ tu_mesh_compute_dump_arena(const struct tu_bo *bo)
              payload[5], payload[6], payload[7]);
 }
 
+/* The raw records of the first output slots, as the vertex stage reads
+ * them.
+ */
+static void
+tu_mesh_compute_dump_slots(const struct tu_bo *bo)
+{
+   const uint32_t *map = (const uint32_t *) bo->map;
+   const uint32_t *cb = map + 16;
+   const uint32_t outputs = cb[TU_MESH_COMPUTE_CB_OUTPUTS_OFFSET];
+   const uint32_t slot_size = cb[TU_MESH_COMPUTE_CB_SLOT_SIZE];
+   const uint32_t vtx_stride = cb[TU_MESH_COMPUTE_CB_STRIDES] & 0xffff;
+   const uint32_t prim_stride = cb[TU_MESH_COMPUTE_CB_STRIDES] >> 16;
+   if (!slot_size || outputs % 4 || slot_size % 4)
+      return;
+
+   mesa_logi("tu meshdump: outputs at %u, slot size %u, vertex stride %u, "
+             "primitive records at %u stride %u, indices at %u, counts at %u",
+             outputs, slot_size, vtx_stride, cb[TU_MESH_COMPUTE_CB_PRIM_RECORDS],
+             prim_stride, cb[TU_MESH_COMPUTE_CB_INDICES],
+             cb[TU_MESH_COMPUTE_CB_COUNTS]);
+
+   for (unsigned w = 0; w < 4; w++) {
+      const uint64_t start = outputs + (uint64_t) w * slot_size;
+      if (start + slot_size > bo->size)
+         break;
+      const uint32_t *slot = map + start / 4;
+      const uint32_t *counts = slot + cb[TU_MESH_COMPUTE_CB_COUNTS] / 4;
+      mesa_logi("tu meshdump: slot %u: %u vertices, %u primitives", w,
+                counts[0], counts[1]);
+      for (unsigned i = 0; i < slot_size / 4; i += 8) {
+         char line[160];
+         int n = snprintf(line, sizeof(line), "tu meshdump: slot %u +%4u:",
+                          w, i * 4);
+         for (unsigned j = i; j < MIN2(i + 8, slot_size / 4); j++)
+            n += snprintf(line + n, sizeof(line) - n, " %08x", slot[j]);
+         mesa_logi("%s", line);
+      }
+   }
+}
+
 /* Called when the command buffer is reset or destroyed. keep_last keeps
  * the largest arena, the last one, for the next recording.
  */
@@ -11744,10 +11784,14 @@ tu_mesh_compute_free_arenas(struct tu_cmd_buffer *cmd, bool keep_last)
       last = util_dynarray_pop(&cmd->mesh_compute_arenas, struct tu_bo *);
 
    if (TU_DEBUG(MESH_DUMP)) {
-      if (last)
+      if (last) {
          tu_mesh_compute_dump_arena(last);
-      util_dynarray_foreach (&cmd->mesh_compute_arenas, struct tu_bo *, bo)
+         tu_mesh_compute_dump_slots(last);
+      }
+      util_dynarray_foreach (&cmd->mesh_compute_arenas, struct tu_bo *, bo) {
          tu_mesh_compute_dump_arena(*bo);
+         tu_mesh_compute_dump_slots(*bo);
+      }
    }
 
    util_dynarray_foreach (&cmd->mesh_compute_arenas, struct tu_bo *, bo) {
@@ -12072,9 +12116,10 @@ tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
     * the earlier work on the arena is done.
     */
    tu_mesh_compute_barrier<CHIP>(cmd, cs);
-   static_assert(TU_MESH_COMPUTE_CB_PAYLOAD_OFFSET - TU_MESH_COMPUTE_CB_CHUNK == 8,
+   static_assert(TU_MESH_COMPUTE_CB_STRIDES - TU_MESH_COMPUTE_CB_CHUNK == 14 &&
+                 TU_MESH_COMPUTE_CB_STRIDES + 1 == TU_MESH_COMPUTE_CB_DWORDS,
                  "control block layout");
-   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 2 + 9);
+   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 2 + 15);
    tu_cs_emit_qw(cs, d->control + TU_MESH_COMPUTE_CB_CHUNK * 4);
    tu_cs_emit(cs, d->chunk);
    tu_cs_emit(cs, d->verts_per_wg);
@@ -12083,6 +12128,12 @@ tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
       tu_cs_emit(cs, 0);
    tu_cs_emit(cs, d->records - d->overflow);
    tu_cs_emit(cs, d->payload - d->overflow);
+   tu_cs_emit(cs, d->outputs - d->overflow);
+   tu_cs_emit(cs, d->l->workgroup_size);
+   tu_cs_emit(cs, d->l->prim_records_offset);
+   tu_cs_emit(cs, d->l->indices_offset);
+   tu_cs_emit(cs, d->l->counts_offset);
+   tu_cs_emit(cs, d->l->vtx_stride | d->l->prim_stride << 16);
    tu_mesh_compute_barrier<CHIP>(cmd, cs);
 
    /* On A8XX the draw states set above run as part of the next CP_EXEC_CS,
