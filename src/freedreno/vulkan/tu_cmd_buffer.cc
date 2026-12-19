@@ -11836,6 +11836,12 @@ static void
 tu_mesh_compute_barrier(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
    tu_cs_emit_wfi(cs);
+   /* The passes run inside the render pass: what the draws left in the
+    * color and depth caches is written out before the cache invalidation,
+    * which is not known to leave them alone.
+    */
+   tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_COLOR);
+   tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_DEPTH);
    tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_CLEAN);
    tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
    tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
