@@ -7558,11 +7558,28 @@ tu_emit_subpass_begin(struct tu_cmd_buffer *cmd)
    tu_emit_subpass_custom_resolve<CHIP>(cmd);
    tu_emit_subpass_begin_gmem<CHIP>(cmd, &resolve_group);
    tu_emit_subpass_begin_sysmem<CHIP>(cmd);
+
+   /* Loads and clears added above only run in GMEM mode. When the generic
+    * clear, which also runs in sysmem, adds nothing, the group is empty in
+    * sysmem and only needs ending in GMEM.
+    */
+   bool gmem_only_group = resolve_group.pending_resolves;
+   resolve_group.pending_resolves = false;
    if (cmd->device->physical_device->info->props.has_generic_clear) {
       tu7_emit_subpass_clear<CHIP>(cmd, &resolve_group);
    }
+   if (resolve_group.pending_resolves)
+      gmem_only_group = false;
+   else
+      resolve_group.pending_resolves = gmem_only_group;
 
-   tu_emit_resolve_group<CHIP>(cmd, &cmd->draw_cs, &resolve_group);
+   if (CHIP >= A7XX && gmem_only_group && TU_DEBUG(RESOLVE_GROUP_GMEM)) {
+      tu_cond_exec_start(&cmd->draw_cs, CP_COND_EXEC_0_RENDER_MODE_GMEM);
+      tu_emit_resolve_group<CHIP>(cmd, &cmd->draw_cs, &resolve_group);
+      tu_cond_exec_end(&cmd->draw_cs);
+   } else {
+      tu_emit_resolve_group<CHIP>(cmd, &cmd->draw_cs, &resolve_group);
+   }
 
    tu6_emit_zs<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
    tu6_emit_mrt<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
