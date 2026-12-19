@@ -161,6 +161,17 @@
 /* Arena offsets of the launch records and the payloads. */
 #define TU_MESH_COMPUTE_CB_RECORDS_OFFSET 24
 #define TU_MESH_COMPUTE_CB_PAYLOAD_OFFSET 25
+/* Output slot layout of the call, for TU_DEBUG=meshdump: the arena offset
+ * of the outputs, the slot size, the offsets in a slot of the primitive
+ * records, the indices and the counts, and the vertex and primitive record
+ * strides (low and high 16 bits).
+ */
+#define TU_MESH_COMPUTE_CB_OUTPUTS_OFFSET 26
+#define TU_MESH_COMPUTE_CB_SLOT_SIZE 27
+#define TU_MESH_COMPUTE_CB_PRIM_RECORDS 28
+#define TU_MESH_COMPUTE_CB_INDICES 29
+#define TU_MESH_COMPUTE_CB_COUNTS 30
+#define TU_MESH_COMPUTE_CB_STRIDES 31
 #define TU_MESH_COMPUTE_CB_DWORDS 32
 
 /* Kinds of driver-built shaders. */
