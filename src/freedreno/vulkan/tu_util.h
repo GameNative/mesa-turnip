@@ -78,6 +78,7 @@ enum tu_debug_flags : uint64_t
    TU_DEBUG_GMEM_WARMUP              = BITFIELD64_BIT(38),
    TU_DEBUG_NO_TIMELINE_SYNC         = BITFIELD64_BIT(39),
    TU_DEBUG_NO_IB_ALIAS              = BITFIELD64_BIT(40),
+   TU_DEBUG_TILING_CACHE             = BITFIELD64_BIT(41),
    TU_DEBUG_DGC                      = BITFIELD64_BIT(44),
    TU_DEBUG_TIMELINE_SYNC            = BITFIELD64_BIT(45),
    TU_DEBUG_IB_ALIAS                 = BITFIELD64_BIT(46),

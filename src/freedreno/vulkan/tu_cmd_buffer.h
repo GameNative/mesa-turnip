@@ -294,6 +294,17 @@ struct tu_cache_state {
    BITMASK_ENUM(tu_cmd_flush_bits) bv_flush_bits;
 };
 
+/* Inputs of the tiling configs last computed into the dynamic framebuffer. */
+struct tu_tiling_cache {
+   bool valid;
+   uint32_t width, height, layers;
+   uint32_t max_tile_w_constraint, max_tile_h_constraint;
+   uint32_t gmem_pixels[TU_GMEM_LAYOUT_COUNT];
+   uint32_t tile_align_w, min_cpp, num_views;
+   bool has_fdm;
+   uint64_t debug;
+};
+
 /* Inputs of the last const draw state built by tu_emit_consts(). */
 struct tu_const_cache {
    bool valid;
@@ -697,6 +708,7 @@ struct tu_cmd_state
 
    struct tu_vs_params last_vs_params;
    struct tu_const_cache const_cache[2];
+   struct tu_tiling_cache tiling_cache;
    bool last_draw_indexed;
 
    /* Set by tu_sw_multiview_draw() while it replays a draw for a single view

@@ -80,6 +80,7 @@ static const struct debug_control tu_debug_options[] = {
    { "lrzpassskip", TU_DEBUG_LRZ_PASS_SKIP },
    { "resgroupgmem", TU_DEBUG_RESOLVE_GROUP_GMEM },
    { "constreuse", TU_DEBUG_CONST_REUSE },
+   { "tilingcache", TU_DEBUG_TILING_CACHE },
    { NULL, 0 }
 };
 
@@ -99,7 +100,7 @@ const uint64_t tu_runtime_debug_flags =
    TU_DEBUG_NO_BIN_MERGING | TU_DEBUG_RESOLVE_SKIP |
    TU_DEBUG_PUSH_CONST_DEDUP | TU_DEBUG_QUERY_SLEEP |
    TU_DEBUG_LRZ_PASS_SKIP | TU_DEBUG_RESOLVE_GROUP_GMEM |
-   TU_DEBUG_CONST_REUSE;
+   TU_DEBUG_CONST_REUSE | TU_DEBUG_TILING_CACHE;
 
 os_file_notifier_t tu_debug_notifier;
 struct tu_env tu_env;

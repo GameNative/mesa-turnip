@@ -4800,6 +4800,38 @@ tu_setup_dynamic_framebuffer(struct tu_cmd_buffer *cmd_buffer,
          view->image->max_tile_h_constraint_fdm;
    }
 
+   /* The base tiling configs only depend on these inputs, and only this
+    * function writes them into the dynamic framebuffer. The divided configs
+    * are rebuilt lazily from initd_divisor.
+    */
+   /* Zeroed so that padding compares equal. */
+   struct tu_tiling_cache key;
+   memset(&key, 0, sizeof(key));
+   key.valid = true;
+   key.width = framebuffer->width;
+   key.height = framebuffer->height;
+   key.layers = framebuffer->layers;
+   key.max_tile_w_constraint = framebuffer->max_tile_w_constraint;
+   key.max_tile_h_constraint = framebuffer->max_tile_h_constraint;
+   key.tile_align_w = pass->tile_align_w;
+   key.min_cpp = pass->min_cpp;
+   key.num_views = pass->num_views;
+   key.has_fdm = pass->has_fdm;
+   key.debug = tu_env.debug.load(std::memory_order_acquire) &
+               (TU_DEBUG_FORCEBIN | TU_DEBUG_NOBIN | TU_DEBUG_NO_BIN_MERGING);
+   memcpy(key.gmem_pixels, pass->gmem_pixels, sizeof(key.gmem_pixels));
+
+   struct tu_tiling_cache *cache = &cmd_buffer->state.tiling_cache;
+   if (TU_DEBUG(TILING_CACHE)) {
+      if (!memcmp(cache, &key, sizeof(key))) {
+         framebuffer->initd_divisor = 1;
+         return;
+      }
+      memcpy(cache, &key, sizeof(key));
+   } else {
+      cache->valid = false;
+   }
+
    tu_framebuffer_init_tiling_config(framebuffer, cmd_buffer->device, pass);
 }
 
