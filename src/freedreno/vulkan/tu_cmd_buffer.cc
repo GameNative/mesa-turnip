@@ -6196,10 +6196,10 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
           cmd->state.pipeline_writes_shading_rate ||
        pipeline->program.reads_shading_rate !=
           cmd->state.pipeline_reads_shading_rate ||
-       pipeline->program.coarse_shading_ok !=
-          cmd->state.pipeline_coarse_shading_ok) {
-      cmd->state.pipeline_coarse_shading_ok =
-         pipeline->program.coarse_shading_ok;
+       pipeline->program.coarse_shading_block !=
+          cmd->state.pipeline_coarse_shading_block) {
+      cmd->state.pipeline_coarse_shading_block =
+         pipeline->program.coarse_shading_block;
       cmd->state.pipeline_writes_shading_rate =
          pipeline->program.writes_shading_rate;
       cmd->state.pipeline_reads_shading_rate =
@@ -9224,6 +9224,11 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
       cmd->state.last_draw_indexed = indexed;
       BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
                  MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+   }
+
+   if (unlikely(cmd->state.coarse_reason != TU_COARSE_OFF)) {
+      cmd->device->coarse_stats[cmd->state.coarse_reason].fetch_add(
+         1, std::memory_order_relaxed);
    }
 
    /* Fill draw stats for autotuner */

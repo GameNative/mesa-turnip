@@ -359,6 +359,27 @@ struct tu_pvtmem_bo {
 
 struct tu_virtio_device;
 
+/* Outcome of tu_force_shading_rate for a draw, counted per draw. */
+enum tu_coarse_reason {
+   TU_COARSE_OFF,
+   TU_COARSE_FORCED,
+   TU_COARSE_BAKED,
+   TU_COARSE_APP_RATE,
+   TU_COARSE_NO_DEPTH,
+   TU_COARSE_DEPTH_OFF,
+   TU_COARSE_ONE_COLOR,
+   TU_COARSE_MSAA,
+   TU_COARSE_NO_FS,
+   TU_COARSE_SHADER_RATE,
+   TU_COARSE_SAMPLE_SHADING,
+   TU_COARSE_DEPTH_EXPORT,
+   TU_COARSE_SAMPLE_MASK,
+   TU_COARSE_MEMORY_WRITE,
+   TU_COARSE_INTERLOCK,
+   TU_COARSE_POST_DEPTH_COVERAGE,
+   TU_COARSE_COUNT,
+};
+
 struct tu_device
 {
    struct vk_device vk;
@@ -584,6 +605,10 @@ struct tu_device
 
    /* Monotonically increasing counter assigned to each tu_image at creation. */
    uint64_t next_image_id;
+
+   /* Draws per tu_coarse_reason while tu_force_shading_rate is active. */
+   std::atomic<uint32_t> coarse_stats[TU_COARSE_COUNT];
+   std::atomic<uint64_t> coarse_stats_ns;
 };
 VK_DEFINE_HANDLE_CASTS(tu_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
 

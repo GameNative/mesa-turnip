@@ -3229,16 +3229,34 @@ tu_pipeline_set_linkage(struct tu_program_descriptor_linkage *link,
    link->constlen = v->constlen;
 }
 
-static bool
-tu_fs_allows_coarse_shading(const struct ir3_shader_variant *fs,
-                            const struct tu_shader *shader)
+/* Forced coarse shading follows the rules a per-draw shading rate has in
+ * D3D12 and Vulkan, except that shaders exporting depth, stencil or the
+ * sample mask, or writing memory, keep full rate: a game that never chose a
+ * coarse rate cannot expect fewer invocations there.
+ */
+static uint32_t
+tu_fs_coarse_shading_block(const struct ir3_shader_variant *fs,
+                           const struct tu_shader *shader)
 {
-   return fs && shader && !fs->empty && !fs->fragcoord_compmask &&
-          !fs->sample_shading && !fs->post_depth_coverage &&
-          !fs->writes_pos && !fs->writes_smask && !fs->writes_stencilref &&
-          !fs->no_earlyz && fs->has_no_side_effects && !fs->has_kill &&
-          !fs->reads_shading_rate &&
-          !shader->fs.uses_interlock;
+   if (!fs || !shader || fs->empty)
+      return BITFIELD_BIT(TU_COARSE_NO_FS);
+
+   uint32_t block = 0;
+   if (fs->reads_shading_rate)
+      block |= BITFIELD_BIT(TU_COARSE_SHADER_RATE);
+   if (fs->sample_shading)
+      block |= BITFIELD_BIT(TU_COARSE_SAMPLE_SHADING);
+   if (fs->writes_pos || fs->writes_stencilref)
+      block |= BITFIELD_BIT(TU_COARSE_DEPTH_EXPORT);
+   if (fs->writes_smask)
+      block |= BITFIELD_BIT(TU_COARSE_SAMPLE_MASK);
+   if (fs->no_earlyz || !fs->has_no_side_effects)
+      block |= BITFIELD_BIT(TU_COARSE_MEMORY_WRITE);
+   if (shader->fs.uses_interlock)
+      block |= BITFIELD_BIT(TU_COARSE_INTERLOCK);
+   if (fs->post_depth_coverage)
+      block |= BITFIELD_BIT(TU_COARSE_POST_DEPTH_COVERAGE);
+   return block;
 }
 
 template <chip CHIP>
@@ -3383,7 +3401,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
          prog->per_layer_viewport;
       prog->writes_shading_rate = l->writes_shading_rate;
       prog->reads_shading_rate = fs->reads_shading_rate;
-      prog->coarse_shading_ok = tu_fs_allows_coarse_shading(fs, fs_shader);
+      prog->coarse_shading_block = tu_fs_coarse_shading_block(fs, fs_shader);
       return;
    }
 
@@ -3445,8 +3463,8 @@ tu_emit_program_state(struct tu_cs *sub_cs,
       prog->per_layer_viewport;
    prog->writes_shading_rate = last_variant->writes_shading_rate;
    prog->reads_shading_rate = fs->reads_shading_rate;
-   prog->coarse_shading_ok =
-      tu_fs_allows_coarse_shading(fs, shaders[MESA_SHADER_FRAGMENT]);
+   prog->coarse_shading_block =
+      tu_fs_coarse_shading_block(fs, shaders[MESA_SHADER_FRAGMENT]);
 }
 
 static const enum mesa_vk_dynamic_graphics_state tu_vertex_input_state[] = {
@@ -5334,50 +5352,63 @@ emit_draw_state(const struct vk_dynamic_graphics_state *dynamic_state,
    return !BITSET_IS_EMPTY(temp);
 }
 
-/* Coarse shading is only forced on single-sampled draws that test or write
- * depth into a depth attachment, which keeps it away from UI, post-processing
- * and depth-only passes. The gbuffer scope also needs several color
- * attachments.
+/* Coarse shading is forced on draws that test or write depth into a depth
+ * attachment, which keeps it away from UI and post-processing passes, and
+ * otherwise follows the per-draw shading rate rules. The gbuffer scope also
+ * needs several color attachments. Returns the rate and sets the reason.
  */
 static uint32_t
-tu_force_coarse_shading(const struct tu_cmd_buffer *cmd,
+tu_force_coarse_shading(struct tu_cmd_buffer *cmd,
                         const struct vk_fragment_shading_rate_state *fsr)
 {
    int rate = tu_env.shading_rate.load(std::memory_order_acquire);
    if (rate < 0)
       rate = cmd->device->instance->drirc.misc.force_shading_rate;
-   if (!rate)
+   if (!rate) {
+      cmd->state.coarse_reason = TU_COARSE_OFF;
       return 0;
+   }
 
    const struct tu_subpass *subpass = cmd->state.subpass;
    const struct vk_depth_stencil_state *ds = &cmd->vk.dynamic_graphics_state.ds;
-   if (!subpass || subpass->samples > VK_SAMPLE_COUNT_1_BIT ||
-       !subpass->depth_used ||
-       !(ds->depth.test_enable || ds->depth.write_enable) ||
-       subpass->fsr_attachment != VK_ATTACHMENT_UNUSED ||
-       !cmd->state.pipeline_coarse_shading_ok ||
-       cmd->state.pipeline_writes_shading_rate ||
-       !vk_fragment_shading_rate_is_disabled(fsr))
-      return 0;
+   enum tu_coarse_reason reason = TU_COARSE_FORCED;
+   if (cmd->state.pipeline_draw_states &
+       (1u << TU_DYNAMIC_STATE_A7XX_FRAGMENT_SHADING_RATE))
+      reason = TU_COARSE_BAKED;
+   else if (!subpass || subpass->fsr_attachment != VK_ATTACHMENT_UNUSED ||
+            !vk_fragment_shading_rate_is_disabled(fsr))
+      reason = TU_COARSE_APP_RATE;
+   else if (cmd->state.pipeline_writes_shading_rate)
+      reason = TU_COARSE_SHADER_RATE;
+   else if (!subpass->depth_used)
+      reason = TU_COARSE_NO_DEPTH;
+   else if (!(ds->depth.test_enable || ds->depth.write_enable))
+      reason = TU_COARSE_DEPTH_OFF;
+   else if (subpass->samples > VK_SAMPLE_COUNT_4_BIT)
+      reason = TU_COARSE_MSAA;
+   else if (cmd->state.pipeline_coarse_shading_block)
+      reason = (enum tu_coarse_reason)
+         (ffs(cmd->state.pipeline_coarse_shading_block) - 1);
 
-   const VkExtent2D *extent = &cmd->state.render_areas[0].extent;
-   if (extent->width * extent->height < 640 * 360)
-      return 0;
-
-   int scene = tu_env.shading_rate_scene.load(std::memory_order_acquire);
-   if (scene < 0) {
-      const char *scope = cmd->device->instance->drirc.misc.force_shading_rate_scope;
-      scene = scope && !strcmp(scope, "scene");
+   if (reason == TU_COARSE_FORCED) {
+      int scene = tu_env.shading_rate_scene.load(std::memory_order_acquire);
+      if (scene < 0) {
+         const char *scope = cmd->device->instance->drirc.misc.force_shading_rate_scope;
+         scene = scope && !strcmp(scope, "scene");
+      }
+      if (!scene) {
+         uint32_t colors = 0;
+         for (uint32_t i = 0; i < subpass->color_count; i++) {
+            if (subpass->color_attachments[i].attachment != VK_ATTACHMENT_UNUSED)
+               colors++;
+         }
+         if (colors < 2)
+            reason = TU_COARSE_ONE_COLOR;
+      }
    }
-   if (scene)
-      return rate;
 
-   uint32_t colors = 0;
-   for (uint32_t i = 0; i < subpass->color_count; i++) {
-      if (subpass->color_attachments[i].attachment != VK_ATTACHMENT_UNUSED)
-         colors++;
-   }
-   return colors >= 2 ? rate : 0;
+   cmd->state.coarse_reason = reason;
+   return reason == TU_COARSE_FORCED ? rate : 0;
 }
 
 template <chip CHIP>

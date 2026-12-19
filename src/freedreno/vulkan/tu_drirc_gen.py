@@ -177,7 +177,7 @@ def declare_options():
           "Pick the nearest mip level instead of blending two levels in samplers with linear minification, no anisotropic filtering, no depth compare and normalized coordinates",
           c_name="sampler_nearest_mip"),
         I("tu_force_shading_rate", 0, 0, 3,
-          "On A7XX and later, shade draws at a coarse rate (1 = 1x2, 2 = 2x1, 3 = 2x2) in single-sampled passes of at least 640x360 pixels recorded in primary command buffers, when the draw tests or writes depth, the application sets no shading rate and the fragment shader does not read the fragment position, run per sample, discard, write depth, stencil, the sample mask or memory, or use interlock",
+          "On A7XX and later, shade draws that test or write depth at a coarse rate (1 = 1x2, 2 = 2x1, 3 = 2x2) when the application sets no shading rate, the pass has at most 4 samples and the fragment shader does not run per sample, export depth, stencil or the sample mask, write memory or use interlock; draws without depth testing, such as UI and post-processing, keep full rate",
           c_name="force_shading_rate"),
         S("tu_force_shading_rate_scope", "gbuffer",
           "Passes tu_force_shading_rate applies to: gbuffer (two or more color attachments) or scene (any number)",

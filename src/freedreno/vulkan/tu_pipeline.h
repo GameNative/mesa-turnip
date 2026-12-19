@@ -163,7 +163,8 @@ struct tu_program_state
 
       bool writes_shading_rate;
       bool reads_shading_rate;
-      bool coarse_shading_ok;
+      /* Bits of tu_coarse_reason that keep the fragment shader at full rate. */
+      uint32_t coarse_shading_block;
       bool uses_ray_intersection;
 };
 

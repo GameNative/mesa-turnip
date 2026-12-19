@@ -665,7 +665,8 @@ struct tu_cmd_state
    VkImageAspectFlags pipeline_feedback_loops;
    bool pipeline_writes_shading_rate;
    bool pipeline_reads_shading_rate;
-   bool pipeline_coarse_shading_ok;
+   uint32_t pipeline_coarse_shading_block;
+   uint8_t coarse_reason;
    bool pipeline_accesses_smask;
 
    bool pipeline_blend_lrz, pipeline_bandwidth, pipeline_disable_fs;

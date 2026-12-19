@@ -11,6 +11,8 @@
 
 #include <inttypes.h>
 
+#include "util/os_time.h"
+
 #include "vk_util.h"
 
 #include "tu_buffer.h"
@@ -339,6 +341,47 @@ resolve_cb_control_patchpoints(struct tu_queue *queue,
    return VK_SUCCESS;
 }
 
+/* Every two seconds while draws are counted, log what
+ * tu_force_shading_rate did with them.
+ */
+static void
+tu_log_coarse_stats(struct tu_device *device)
+{
+   static const char *names[TU_COARSE_COUNT] = {
+      "off",
+      "forced",
+      "baked_rate",
+      "app_rate",
+      "no_depth_attachment",
+      "depth_test_write_off",
+      "one_color_target",
+      "msaa_8x",
+      "no_fragment_shader",
+      "shader_rate",
+      "sample_shading",
+      "depth_stencil_export",
+      "sample_mask_export",
+      "memory_write",
+      "interlock",
+      "post_depth_coverage",
+   };
+   uint64_t now = os_time_get_nano();
+   uint64_t last = device->coarse_stats_ns.load(std::memory_order_relaxed);
+   if (now - last < 2000000000ull ||
+       !device->coarse_stats_ns.compare_exchange_strong(last, now))
+      return;
+
+   char line[512];
+   int len = 0;
+   for (unsigned i = TU_COARSE_FORCED; i < TU_COARSE_COUNT; i++) {
+      uint32_t n = device->coarse_stats[i].exchange(0, std::memory_order_relaxed);
+      if (n && len < (int) sizeof(line))
+         len += snprintf(line + len, sizeof(line) - len, " %s=%u", names[i], n);
+   }
+   if (len)
+      mesa_logi("tu_force_shading_rate draws:%s", line);
+}
+
 static VkResult
 queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 {
@@ -419,6 +462,7 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    MESA_TRACE_FUNC();
    struct tu_queue *queue = list_entry(_queue, struct tu_queue, vk);
    struct tu_device *device = queue->device;
+   tu_log_coarse_stats(device);
    bool u_trace_enabled = u_trace_should_process(&queue->device->trace_context);
    struct util_dynarray dump_cmds;
    struct tu_cs *autotune_cs = NULL;
