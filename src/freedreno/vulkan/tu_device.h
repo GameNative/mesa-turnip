@@ -455,6 +455,9 @@ struct tu_device
 
    struct tu_shader *empty_tcs, *empty_tes, *empty_gs, *empty_fs, *empty_fs_fdm;
 
+   /* Setup pass of the compute mesh path, without and with a task shader. */
+   struct tu_shader *mesh_compute_setup[2];
+
    uint32_t vsc_draw_strm_pitch;
    uint32_t vsc_prim_strm_pitch;
    BITSET_DECLARE(custom_border_color, TU_BORDER_COLOR_COUNT);

@@ -1520,8 +1520,17 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
             const struct tu_pipeline_layout *layout,
             uint32_t read_only_input_attachments,
             bool dynamic_renderpass,
+            bool mesh_compute,
             struct ir3_const_allocations *const_allocs)
 {
+   /* The parameters of the compute mesh path are loaded to the first
+    * registers of every shader of the path, ahead of the driver params.
+    */
+   if (mesh_compute) {
+      const_allocs->max_const_offset_vec4 =
+         MAX2(const_allocs->max_const_offset_vec4, TU_MESH_COMPUTE_CONST_VEC4);
+   }
+
    /* Allocate driver params as early as possible as a workaround for the
     * following case:
     * - CP_DRAW_INDIRECT_MULTI_1_DST_OFF apparently tries to upload consts
@@ -3536,6 +3545,10 @@ tu_shader_cache_process_blob(IO &io, struct tu_shader *shader)
    default:
       break;
    }
+
+   io.u8(shader->mesh_compute_stage);
+   if (shader->mesh_compute_stage == TU_MESH_COMPUTE_STAGE_MESH)
+      io.bytes(&shader->mesh_compute, sizeof(shader->mesh_compute));
 }
 
 static bool
@@ -3815,11 +3828,16 @@ tu_shader_create(struct tu_device *dev,
    if (nir->info.stage == MESA_SHADER_MESH)
       shader->aqe_layout = info->aqe_layout;
 
+   shader->mesh_compute_stage = info->mesh_compute_stage;
+   if (info->mesh_compute_stage == TU_MESH_COMPUTE_STAGE_MESH)
+      shader->mesh_compute = info->mesh_compute;
+
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
    struct ir3_const_allocations const_allocs = {};
    NIR_PASS(_, nir, tu_lower_io, dev, shader, ir3_key, layout,
             key->read_only_input_attachments, key->dynamic_renderpass,
+            info->mesh_compute_stage != TU_MESH_COMPUTE_STAGE_NONE,
             &const_allocs);
 
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
@@ -4038,7 +4056,7 @@ tu_compile_shaders(struct tu_device *device,
 {
    struct ir3_shader_key ir3_key = {};
    struct tu_shader_info info[MESA_SHADER_MESH_STAGES] = {};
-   bool native_mesh = false;
+   bool native_mesh = false, compute_mesh = false;
    unsigned mesh_verts_per_prim = 0;
    VkResult result = VK_SUCCESS;
    void *mem_ctx = ralloc_context(NULL);
@@ -4103,7 +4121,10 @@ tu_compile_shaders(struct tu_device *device,
          (enum mesa_prim) nir[MESA_SHADER_MESH]->info.mesh.primitive_type);
    }
 
-   native_mesh = nir[MESA_SHADER_MESH] != NULL;
+   native_mesh = nir[MESA_SHADER_MESH] &&
+      device->physical_device->mesh_shader_mode == TU_MESH_SHADER_NATIVE;
+   compute_mesh = nir[MESA_SHADER_MESH] &&
+      device->physical_device->mesh_shader_mode == TU_MESH_SHADER_COMPUTE;
    if (native_mesh) {
       if (nir[MESA_SHADER_TASK])
          NIR_PASS(_, nir[MESA_SHADER_TASK], tu_nir_prepare_task_aqe);
@@ -4170,6 +4191,53 @@ tu_compile_shaders(struct tu_device *device,
       NIR_PASS(_, mesh, nir_lower_compute_system_values, NULL);
       NIR_PASS(_, mesh, nir_opt_idiv_const, 8);
       NIR_PASS(_, mesh, nir_lower_idiv, &idiv_options);
+   }
+
+   /* The task and mesh shaders become compute shaders and the mesh outputs
+    * reach rasterization through a generated vertex shader. It is not part
+    * of the NIR kept for linking: linking generates it again.
+    */
+   if (compute_mesh) {
+      const nir_lower_idiv_options idiv_options = {
+         .allow_fp16 = true,
+      };
+      nir_shader *task = nir[MESA_SHADER_TASK];
+      nir_shader *mesh = nir[MESA_SHADER_MESH];
+      struct tu_mesh_compute_layout *l = &info[MESA_SHADER_MESH].mesh_compute;
+
+      tu_mesh_compute_layout_init(mesh, task, l);
+
+      if (task) {
+         const nir_lower_task_shader_options task_options = {
+            .payload_to_shared_for_atomics = true,
+            .payload_to_shared_for_small_types = true,
+         };
+         NIR_PASS(_, task, nir_lower_task_shader, task_options);
+         NIR_PASS(_, task, tu_nir_lower_task_compute, l->payload_stride);
+         NIR_PASS(_, task, nir_lower_compute_system_values, NULL);
+         NIR_PASS(_, task, nir_opt_idiv_const, 8);
+         NIR_PASS(_, task, nir_lower_idiv, &idiv_options);
+         tu_mesh_compute_to_compute_stage(task);
+         info[MESA_SHADER_TASK].mesh_compute_stage = TU_MESH_COMPUTE_STAGE_TASK;
+      }
+
+      NIR_PASS(_, mesh, tu_nir_lower_mesh_compute, l);
+      NIR_PASS(_, mesh, nir_lower_compute_system_values, NULL);
+      NIR_PASS(_, mesh, nir_opt_idiv_const, 8);
+      NIR_PASS(_, mesh, nir_lower_idiv, &idiv_options);
+      tu_mesh_compute_to_compute_stage(mesh);
+      info[MESA_SHADER_MESH].mesh_compute_stage = TU_MESH_COMPUTE_STAGE_MESH;
+
+      nir_shader *vs = tu_mesh_compute_build_vs(
+         ir3_get_compiler_options(device->compiler), l);
+      ralloc_steal(mem_ctx, vs);
+      NIR_PASS(_, vs, nir_opt_idiv_const, 8);
+      NIR_PASS(_, vs, nir_lower_idiv, &idiv_options);
+      nir[MESA_SHADER_VERTEX] = vs;
+      info[MESA_SHADER_VERTEX].mesh_compute_stage = TU_MESH_COMPUTE_STAGE_VS;
+
+      if (nir[MESA_SHADER_FRAGMENT])
+         NIR_PASS(_, nir[MESA_SHADER_FRAGMENT], tu_nir_lower_fs_for_compute_mesh);
    }
 
    /* With pipelines, tessellation modes can be set on either shader, for
@@ -4400,6 +4468,54 @@ tu_empty_fs_create(struct tu_device *dev, struct tu_shader **shader,
    return tu_upload_shader(dev, *shader);
 }
 
+/* The setup pass of the compute mesh path, with and without a task
+ * shader.
+ */
+static VkResult
+tu_mesh_compute_setup_create(struct tu_device *dev, struct tu_shader **shader,
+                             bool has_task)
+{
+   nir_shader *nir = tu_mesh_compute_build_setup(
+      ir3_get_compiler_options(dev->compiler), has_task);
+
+   struct ir3_const_allocations const_allocs = {};
+   const_allocs.max_const_offset_vec4 = TU_MESH_COMPUTE_CONST_VEC4;
+
+   const struct ir3_shader_options options = {
+      .api_wavesize = IR3_SINGLE_ONLY,
+      .real_wavesize = IR3_SINGLE_ONLY,
+      .const_allocs = const_allocs,
+   };
+
+   ir3_finalize_nir(dev->compiler, &options.nir_options, nir);
+
+   *shader = tu_shader_init(dev, NULL, 0);
+   if (!*shader) {
+      ralloc_free(nir);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   struct ir3_shader_key key = {};
+   struct ir3_shader *ir3_shader =
+      ir3_shader_from_nir(dev->compiler, nir, &options);
+   (*shader)->variant = ir3_shader_create_variant(ir3_shader, &key, false);
+   ir3_shader_destroy(ir3_shader);
+
+   if (!(*shader)->variant) {
+      vk_free(&dev->vk.alloc, *shader);
+      *shader = NULL;
+      return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+                       "failed to compile the mesh setup shader");
+   }
+
+   VkResult result = tu_upload_shader(dev, *shader);
+   if (result != VK_SUCCESS) {
+      vk_free(&dev->vk.alloc, *shader);
+      *shader = NULL;
+   }
+   return result;
+}
+
 VkResult
 tu_init_empty_shaders(struct tu_device *dev)
 {
@@ -4425,6 +4541,15 @@ tu_init_empty_shaders(struct tu_device *dev)
    if (result != VK_SUCCESS)
       goto out;
 
+   if (dev->physical_device->mesh_shader_mode == TU_MESH_SHADER_COMPUTE) {
+      for (unsigned i = 0; i < ARRAY_SIZE(dev->mesh_compute_setup); i++) {
+         result = tu_mesh_compute_setup_create(dev, &dev->mesh_compute_setup[i],
+                                               i == 1);
+         if (result != VK_SUCCESS)
+            goto out;
+      }
+   }
+
    return VK_SUCCESS;
 
 out:
@@ -4438,6 +4563,13 @@ out:
       vk_pipeline_cache_object_unref(&dev->vk, &dev->empty_fs->base);
    if (dev->empty_fs_fdm)
       vk_pipeline_cache_object_unref(&dev->vk, &dev->empty_fs_fdm->base);
+   for (unsigned i = 0; i < ARRAY_SIZE(dev->mesh_compute_setup); i++) {
+      if (dev->mesh_compute_setup[i]) {
+         vk_pipeline_cache_object_unref(&dev->vk,
+                                        &dev->mesh_compute_setup[i]->base);
+         dev->mesh_compute_setup[i] = NULL;
+      }
+   }
    return result;
 }
 
@@ -4449,6 +4581,11 @@ tu_destroy_empty_shaders(struct tu_device *dev)
    vk_pipeline_cache_object_unref(&dev->vk, &dev->empty_gs->base);
    vk_pipeline_cache_object_unref(&dev->vk, &dev->empty_fs->base);
    vk_pipeline_cache_object_unref(&dev->vk, &dev->empty_fs_fdm->base);
+   for (unsigned i = 0; i < ARRAY_SIZE(dev->mesh_compute_setup); i++) {
+      if (dev->mesh_compute_setup[i])
+         vk_pipeline_cache_object_unref(&dev->vk,
+                                        &dev->mesh_compute_setup[i]->base);
+   }
 }
 
 void

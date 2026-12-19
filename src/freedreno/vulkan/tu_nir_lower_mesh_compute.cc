@@ -91,7 +91,7 @@ is_mesh_output_access(const nir_intrinsic_instr *intr, bool *per_primitive,
 }
 
 void
-tu_mesh_compute_layout_init(const nir_shader *mesh, bool has_task,
+tu_mesh_compute_layout_init(const nir_shader *mesh, const nir_shader *task,
                             struct tu_mesh_compute_layout *l)
 {
    memset(l, 0, sizeof(*l));
@@ -105,7 +105,7 @@ tu_mesh_compute_layout_init(const nir_shader *mesh, bool has_task,
    l->verts_per_prim = vertices_per_primitive(mesh);
    l->clip_distance_array_size = mesh->info.clip_distance_array_size;
    l->cull_distance_array_size = mesh->info.cull_distance_array_size;
-   l->has_task = has_task;
+   l->has_task = task != NULL;
 
    bool vtx_used[VARYING_SLOT_MAX] = {};
    bool prim_used[VARYING_SLOT_MAX] = {};
@@ -165,14 +165,18 @@ tu_mesh_compute_layout_init(const nir_shader *mesh, bool has_task,
    l->counts_offset = l->indices_offset +
                       l->max_primitives * l->verts_per_prim * 4;
    l->workgroup_size = align(l->counts_offset + 8, 64);
-   l->payload_stride = align(MAX2(mesh->info.task_payload_size, 4), 16);
+
+   unsigned payload_size = mesh->info.task_payload_size;
+   if (task)
+      payload_size = MAX2(payload_size, task->info.task_payload_size);
+   l->payload_stride = align(MAX2(payload_size, 4), 16);
 }
 
 uint32_t
 tu_mesh_compute_chunk_size(const struct tu_mesh_compute_layout *l)
 {
-   uint32_t chunk = TU_MESH_COMPUTE_ARENA_SIZE / l->workgroup_size;
-   return MIN2(chunk, 65535);
+   uint32_t chunk = TU_MESH_COMPUTE_OUTPUT_BUDGET / l->workgroup_size;
+   return CLAMP(chunk, 1, 65535);
 }
 
 /* Converts a stored value to 32-bit components. */
@@ -208,6 +212,19 @@ from_u32(nir_builder *b, nir_def *value, unsigned bit_size, nir_alu_type type)
    }
 }
 
+/* Outputs and the payload live in global memory. */
+static bool
+lower_barrier_modes(nir_intrinsic_instr *intr)
+{
+   const nir_variable_mode moved = nir_var_shader_out | nir_var_mem_task_payload;
+   nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
+   if (!(modes & moved))
+      return false;
+   nir_intrinsic_set_memory_modes(
+      intr, (nir_variable_mode) ((modes & ~moved) | nir_var_mem_global));
+   return true;
+}
+
 /* Split a linear workgroup index into a 3D id over grid. */
 static nir_def *
 split_index(nir_builder *b, nir_def *index, nir_def *grid)
@@ -225,8 +242,7 @@ static nir_def *
 task_index(nir_builder *b)
 {
    nir_def *id = nir_load_workgroup_id(b);
-   nir_def *grid = nir_load_const_ir3(b, 3, 32, nir_imm_int(b, 0),
-                                      .base = TU_MESH_COMPUTE_TASK_GRID);
+   nir_def *grid = nir_load_num_workgroups(b);
    nir_def *gx = nir_channel(b, grid, 0);
    nir_def *gy = nir_channel(b, grid, 1);
    nir_def *t =
@@ -257,16 +273,17 @@ lower_task_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    b->cursor = nir_before_instr(&intr->instr);
 
    switch (intr->intrinsic) {
-   case nir_intrinsic_load_num_workgroups:
-      nir_def_replace(&intr->def,
-                      nir_load_const_ir3(b, 3, 32, nir_imm_int(b, 0),
-                                         .base = TU_MESH_COMPUTE_TASK_GRID));
+   case nir_intrinsic_load_base_workgroup_id:
+      nir_def_replace(&intr->def, nir_imm_zero(b, 3, intr->def.bit_size));
       return true;
 
    case nir_intrinsic_load_draw_id:
       nir_def_replace(&intr->def,
                       const_dword(b, TU_MESH_COMPUTE_TASK_DRAW_ID));
       return true;
+
+   case nir_intrinsic_barrier:
+      return lower_barrier_modes(intr);
 
    case nir_intrinsic_store_task_payload: {
       nir_def *value = intr->src[0].ssa;
@@ -324,10 +341,8 @@ lower_task_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * nir_lower_compute_system_values() again afterwards.
  */
 bool
-tu_nir_lower_task_compute(nir_shader *task)
+tu_nir_lower_task_compute(nir_shader *task, unsigned payload_stride)
 {
-   unsigned payload_stride = align(MAX2(task->info.task_payload_size, 4), 16);
-
    /* A workgroup that never reaches the launch launches nothing, and its
     * record must not keep a value from an earlier draw.
     */
@@ -503,6 +518,18 @@ lower_mesh_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_def_replace(&intr->def, s->num_workgroups);
       return true;
 
+   case nir_intrinsic_load_base_workgroup_id:
+      nir_def_replace(&intr->def, nir_imm_zero(b, 3, intr->def.bit_size));
+      return true;
+
+   case nir_intrinsic_load_global_invocation_id: {
+      nir_def *size = nir_load_workgroup_size(b);
+      nir_def *id = nir_iadd(b, nir_imul(b, s->workgroup_id, size),
+                             nir_load_local_invocation_id(b));
+      nir_def_replace(&intr->def, nir_u2uN(b, id, intr->def.bit_size));
+      return true;
+   }
+
    case nir_intrinsic_load_draw_id:
       nir_def_replace(&intr->def,
                       const_dword(b, TU_MESH_COMPUTE_MESH_DRAW_ID));
@@ -538,16 +565,8 @@ lower_mesh_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return true;
    }
 
-   case nir_intrinsic_barrier: {
-      /* Outputs live in global memory now. */
-      nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
-      if (!(modes & nir_var_shader_out))
-         return false;
-      nir_intrinsic_set_memory_modes(
-         intr, (nir_variable_mode) ((modes & ~nir_var_shader_out) |
-                                    nir_var_mem_global));
-      return true;
-   }
+   case nir_intrinsic_barrier:
+      return lower_barrier_modes(intr);
 
    default:
       break;
@@ -616,7 +635,7 @@ store_vs_output(nir_builder *b, nir_def *value, unsigned slot)
 
    nir_alu_type type =
       slot == VARYING_SLOT_LAYER || slot == VARYING_SLOT_VIEWPORT ||
-            slot == VARYING_SLOT_PRIMITIVE_ID ||
+            slot == TU_MESH_COMPUTE_PRIMITIVE_ID_SLOT ||
             slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE
          ? nir_type_int32
          : nir_type_float32;
@@ -704,7 +723,10 @@ tu_mesh_compute_build_vs(const nir_shader_compiler_options *options,
       nir_def *value = load_u32(&b, slot,
                                 nir_iadd_imm(&b, prim_base, l->prim_off[s]),
                                 l->prim_comps[s]);
-      store_vs_output(&b, value, s);
+      store_vs_output(&b, value,
+                      s == VARYING_SLOT_PRIMITIVE_ID
+                         ? TU_MESH_COMPUTE_PRIMITIVE_ID_SLOT
+                         : s);
    }
 
    nir_shader_gather_info(b.shader, b.impl);
@@ -713,12 +735,19 @@ tu_mesh_compute_build_vs(const nir_shader_compiler_options *options,
 }
 
 /* Setup shader: one invocation. Reads the grid (the draw's or the task
- * dispatch's) and, with a task shader, turns the launch counts into
- * exclusive prefix sums. Writes the control block.
+ * dispatch's) and the draw count, and with a task shader turns the launch
+ * counts into exclusive prefix sums. Writes the control block. Consts, in
+ * dwords:
  *
- *    c0.xy control block, c0.zw launch records, c1.xy grid,
- *    c1.z workgroups per chunk, c1.w vertices per workgroup,
- *    c2.x launch record capacity
+ *    TU_MESH_COMPUTE_SETUP_CONTROL       control block
+ *    TU_MESH_COMPUTE_SETUP_RECORDS       launch records
+ *    TU_MESH_COMPUTE_SETUP_GRID          address of the grid
+ *    TU_MESH_COMPUTE_SETUP_CHUNK         mesh workgroups per chunk
+ *    TU_MESH_COMPUTE_SETUP_VERTS_PER_WG  vertices drawn per mesh workgroup
+ *    TU_MESH_COMPUTE_SETUP_CAPACITY      launch record capacity
+ *    TU_MESH_COMPUTE_SETUP_DRAW_INDEX    index of the draw
+ *    TU_MESH_COMPUTE_SETUP_COUNT         address of the draw count, or 0
+ *    TU_MESH_COMPUTE_SETUP_OVERFLOW      address of the overflow word
  */
 nir_shader *
 tu_mesh_compute_build_setup(const nir_shader_compiler_options *options,
@@ -730,20 +759,41 @@ tu_mesh_compute_build_setup(const nir_shader_compiler_options *options,
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
 
-   nir_def *control = const_ptr(&b, 0);
-   nir_def *records = const_ptr(&b, 2);
-   nir_def *grid = load_u32(&b, const_ptr(&b, 4), nir_imm_int(&b, 0), 3);
-   nir_def *chunk = const_dword(&b, 6);
-   nir_def *verts_per_wg = const_dword(&b, 7);
+   nir_def *control = const_ptr(&b, TU_MESH_COMPUTE_SETUP_CONTROL);
+   nir_def *records = const_ptr(&b, TU_MESH_COMPUTE_SETUP_RECORDS);
+   nir_def *chunk = const_dword(&b, TU_MESH_COMPUTE_SETUP_CHUNK);
+   nir_def *verts_per_wg = const_dword(&b, TU_MESH_COMPUTE_SETUP_VERTS_PER_WG);
+   nir_def *count_ptr = const_ptr(&b, TU_MESH_COMPUTE_SETUP_COUNT);
+
+   /* Draws at or past the draw count draw nothing. */
+   nir_variable *active_var =
+      nir_local_variable_create(b.impl, glsl_bool_type(), "active");
+   nir_store_var(&b, active_var, nir_imm_true(&b), 1);
+   nir_push_if(&b, nir_ine_imm(&b, count_ptr, 0));
+   {
+      nir_def *count = load_u32(&b, count_ptr, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, active_var,
+                    nir_ult(&b, const_dword(&b, TU_MESH_COMPUTE_SETUP_DRAW_INDEX),
+                            count), 1);
+   }
+   nir_pop_if(&b, NULL);
+   nir_def *active = nir_load_var(&b, active_var);
+
+   nir_def *grid = load_u32(&b, const_ptr(&b, TU_MESH_COMPUTE_SETUP_GRID),
+                            nir_imm_int(&b, 0), 3);
+   grid = nir_bcsel(&b, active, grid, nir_imm_zero(&b, 3, 32));
 
    nir_def *grid_count = nir_imul(&b, nir_channel(&b, grid, 0),
                                   nir_imul(&b, nir_channel(&b, grid, 1),
                                            nir_channel(&b, grid, 2)));
    nir_def *total;
    nir_def *num_tasks = nir_imm_int(&b, 0);
+   nir_def *overflow = nir_imm_false(&b);
 
    if (has_task) {
-      num_tasks = nir_umin(&b, grid_count, const_dword(&b, 8));
+      nir_def *capacity = const_dword(&b, TU_MESH_COMPUTE_SETUP_CAPACITY);
+      num_tasks = nir_umin(&b, grid_count, capacity);
+      overflow = nir_ult(&b, capacity, grid_count);
 
       nir_variable *sum = nir_local_variable_create(b.impl, glsl_uint_type(), "sum");
       nir_variable *i = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
@@ -760,7 +810,7 @@ tu_mesh_compute_build_setup(const nir_shader_compiler_options *options,
          nir_def *s = nir_load_var(&b, sum);
          store_u32(&b, s, records, offset, 0x1);
 
-         /* Stays below 2^31: work past the last chunk is not drawn. */
+         /* Saturates below 2^31; the overflow check catches it. */
          nir_store_var(&b, sum,
                        nir_umin(&b, nir_iadd(&b, s, count),
                                 nir_imm_int(&b, 0x7fffffff)), 1);
@@ -772,6 +822,17 @@ tu_mesh_compute_build_setup(const nir_shader_compiler_options *options,
    } else {
       total = grid_count;
    }
+
+   nir_def *limit = nir_imul_imm(&b, chunk, TU_MESH_COMPUTE_MAX_CHUNKS);
+   overflow = nir_ior(&b, overflow, nir_ult(&b, limit, total));
+   nir_push_if(&b, overflow);
+   {
+      store_u32(&b, nir_imm_int(&b, 1),
+                const_ptr(&b, TU_MESH_COMPUTE_SETUP_OVERFLOW),
+                nir_imm_int(&b, 0), 0x1);
+   }
+   nir_pop_if(&b, NULL);
+   total = nir_umin(&b, total, limit);
 
    store_u32(&b, nir_vec2(&b, total, num_tasks), control,
              nir_imm_int(&b, TU_MESH_COMPUTE_CB_TOTAL * 4), 0x3);
@@ -801,23 +862,86 @@ tu_mesh_compute_build_setup(const nir_shader_compiler_options *options,
    return b.shader;
 }
 
-/* Fragment shaders of a mesh pipeline read per-primitive inputs from flat
- * varyings written on every corner by the generated vertex shader.
+/* Fragment shaders of a compute mesh pipeline read per-primitive inputs
+ * from flat varyings written on every corner by the generated vertex
+ * shader, and PrimitiveId from TU_MESH_COMPUTE_PRIMITIVE_ID_SLOT instead of
+ * the hardware primitive counter. Runs on lowered I/O.
  */
+static bool
+lower_fs_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   unsigned offset_src;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_per_primitive_input:
+      offset_src = 0;
+      break;
+   case nir_intrinsic_load_interpolated_input:
+      offset_src = 1;
+      break;
+   default:
+      return false;
+   }
+
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   bool primitive_id = sem.location == VARYING_SLOT_PRIMITIVE_ID;
+   if (intr->intrinsic != nir_intrinsic_load_per_primitive_input &&
+       !primitive_id)
+      return false;
+
+   if (primitive_id)
+      sem.location = TU_MESH_COMPUTE_PRIMITIVE_ID_SLOT;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *value =
+      nir_load_input(b, intr->def.num_components, intr->def.bit_size,
+                     intr->src[offset_src].ssa,
+                     .base = nir_intrinsic_base(intr),
+                     .component = nir_intrinsic_component(intr),
+                     .dest_type = nir_intrinsic_dest_type(intr),
+                     .io_semantics = sem);
+   nir_def_replace(&intr->def, value);
+   return true;
+}
+
 bool
 tu_nir_lower_fs_for_compute_mesh(nir_shader *fs)
 {
-   bool progress = false;
-
    nir_foreach_shader_in_variable (var, fs) {
-      if (!var->data.per_primitive)
-         continue;
-
-      var->data.per_primitive = false;
-      var->data.interpolation = INTERP_MODE_FLAT;
-      progress = true;
+      if (var->data.per_primitive) {
+         var->data.per_primitive = false;
+         var->data.interpolation = INTERP_MODE_FLAT;
+      }
+      if (var->data.location == VARYING_SLOT_PRIMITIVE_ID)
+         var->data.location = TU_MESH_COMPUTE_PRIMITIVE_ID_SLOT;
    }
+
+   bool progress = nir_shader_intrinsics_pass(fs, lower_fs_input,
+                                              nir_metadata_control_flow,
+                                              NULL);
+   if (progress)
+      nir_recompute_io_bases(fs, nir_var_shader_in);
 
    fs->info.per_primitive_inputs = 0;
    return progress;
+}
+
+/* Turns a lowered task or mesh shader into a compute shader. */
+void
+tu_mesh_compute_to_compute_stage(nir_shader *nir)
+{
+   nir_foreach_variable_with_modes_safe (var, nir,
+                                         nir_var_shader_in |
+                                         nir_var_shader_out |
+                                         nir_var_mem_task_payload) {
+      exec_node_remove(&var->node);
+   }
+
+   nir->info.stage = MESA_SHADER_COMPUTE;
+   nir->info.outputs_written = 0;
+   nir->info.outputs_read = 0;
+   nir->info.per_primitive_outputs = 0;
+   nir->info.per_view_outputs = 0;
+   memset(&nir->info.mesh, 0, sizeof(nir->info.mesh));
+   memset(&nir->info.cs, 0, sizeof(nir->info.cs));
 }

@@ -2734,12 +2734,14 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
 
    /* A fragment shader behind a native mesh shader reads its inputs where
     * the mesh shader writes them, and the mesh output layout depends on the
-    * fragment shader, so both are recompiled when linking libraries.
+    * fragment shader, so both are recompiled when linking libraries. Behind
+    * a compute mesh shader it reads per-primitive inputs and PrimitiveId
+    * from the generated vertex shader's outputs.
     */
    const bool link_fs_mesh =
       builder->num_libraries &&
-      builder->device->physical_device->mesh_shader_mode ==
-         TU_MESH_SHADER_NATIVE &&
+      builder->device->physical_device->mesh_shader_mode !=
+         TU_MESH_SHADER_NONE &&
       (pipeline->active_stages &
        (VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT)) ==
          (VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -2874,9 +2876,16 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       unsigned char shader_blake3[BLAKE3_KEY_LEN + 1];
       memcpy(shader_blake3, pipeline_blake3, sizeof(pipeline_blake3));
 
+      /* The compute mesh path generates the vertex shader. */
+      const bool compute_mesh =
+         builder->device->physical_device->mesh_shader_mode ==
+            TU_MESH_SHADER_COMPUTE &&
+         (stage_infos[MESA_SHADER_MESH] || nir[MESA_SHADER_MESH]);
+
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < ARRAY_SIZE(nir);
            stage = static_cast<mesa_shader_stage>(stage + 1)) {
-         if (stage_infos[stage] || nir[stage]) {
+         if (stage_infos[stage] || nir[stage] ||
+             (compute_mesh && stage == MESA_SHADER_VERTEX)) {
             bool shader_application_cache_hit;
             shader_blake3[BLAKE3_KEY_LEN] = static_cast<unsigned char>(stage);
             shaders[stage] =

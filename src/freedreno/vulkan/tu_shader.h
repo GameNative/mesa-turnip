@@ -14,6 +14,7 @@
 
 #include "tu_cs.h"
 #include "tu_descriptor_set.h"
+#include "tu_mesh_compute.h"
 #include "tu_suballoc.h"
 
 struct tu_inline_ubo
@@ -187,6 +188,12 @@ struct tu_shader
 
    /* Output layout of a native mesh shader. */
    struct tu_mesh_layout aqe_layout;
+
+   /* enum tu_mesh_compute_stage, and the output layout of a compute mesh
+    * shader.
+    */
+   uint8_t mesh_compute_stage;
+   struct tu_mesh_compute_layout mesh_compute;
 };
 
 /* Whether a mesh shader runs on the hardware mesh pipeline. */
@@ -231,6 +238,8 @@ struct tu_shader_key {
 struct tu_shader_info {
    bool per_layer_viewport;
    struct tu_mesh_layout aqe_layout;
+   uint8_t mesh_compute_stage;
+   struct tu_mesh_compute_layout mesh_compute;
 };
 
 extern const struct vk_pipeline_cache_object_ops tu_shader_ops;
