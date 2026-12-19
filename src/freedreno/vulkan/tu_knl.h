@@ -30,6 +30,8 @@ enum tu_bo_alloc_flags {
    TU_BO_ALLOC_SHAREABLE = 1 << 5,
    TU_BO_ALLOC_IMPLICIT_SYNC = 1 << 6,
    TU_BO_ALLOC_NO_32B_ROLLOVER = 1 << 7,
+   /* May hold command streams or draw states that the CP fetches. */
+   TU_BO_ALLOC_CMDSTREAM = 1 << 8,
 };
 
 enum tu_mem_sync_op {
@@ -57,6 +59,11 @@ struct tu_bo {
     * export file descriptor.
     */
    int shared_fd;
+
+   /* Id of the virtual BO the CP fetches this BO through, or 0. When set,
+    * iova is the address of the alias.
+    */
+   uint32_t kgsl_alias_id;
 #endif
 
    bool implicit_sync : 1;

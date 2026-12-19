@@ -420,6 +420,143 @@ kgsl_align_flag(uint64_t align)
    return 0;
 }
 
+static int
+kgsl_alias_bind(struct tu_device *dev, uint32_t alias_id, uint32_t bo_id,
+                uint64_t size, uint32_t op)
+{
+   struct kgsl_gpumem_bind_range range = {
+      .child_offset = 0,
+      .target_offset = 0,
+      .length = size,
+      .child_id = bo_id,
+      .op = op,
+   };
+
+   struct kgsl_gpumem_bind_ranges req = {
+      .ranges = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&range)),
+      .ranges_nents = 1,
+      .ranges_size = sizeof(range),
+      .id = alias_id,
+      .flags = 0,
+   };
+
+   return safe_ioctl(dev->physical_device->local_fd,
+                     IOCTL_KGSL_GPUMEM_BIND_RANGES, &req);
+}
+
+static void
+kgsl_alias_free(struct tu_device *dev, uint32_t alias_id)
+{
+   struct kgsl_gpuobj_free req = {
+      .id = alias_id,
+   };
+
+   safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUOBJ_FREE, &req);
+}
+
+static bool
+kgsl_alias_alloc(struct tu_device *dev, uint64_t size, bool force_32bit,
+                 uint32_t *out_id, uint64_t *out_iova)
+{
+   struct kgsl_gpuobj_alloc req = {
+      .size = size,
+      .flags = KGSL_MEMFLAGS_VBO |
+               (force_32bit ? KGSL_MEMFLAGS_FORCE_32BIT : 0),
+   };
+
+   if (safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUOBJ_ALLOC,
+                  &req))
+      return false;
+
+   struct kgsl_gpumem_get_info info = {
+      .id = req.id,
+   };
+
+   if (safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUMEM_GET_INFO,
+                  &info)) {
+      kgsl_alias_free(dev, req.id);
+      return false;
+   }
+
+   *out_id = req.id;
+   *out_iova = info.gpuaddr;
+   return true;
+}
+
+static bool
+kgsl_range_crosses_4g(uint64_t iova, uint64_t size)
+{
+   return (iova >> 32) != ((iova + size - 1) >> 32);
+}
+
+#define TU_KGSL_ALIAS_PLACEMENT_TRIES 4
+
+/* Makes the CP fetch the BO through a virtual BO bound to the BO's pages, so
+ * that the alias can be torn down before the BO is freed. On any failure the
+ * BO keeps its own address.
+ */
+static void
+kgsl_bo_alias_init(struct tu_device *dev, struct tu_bo *bo, bool no_rollover)
+{
+   uint32_t rejected[TU_KGSL_ALIAS_PLACEMENT_TRIES];
+   unsigned num_rejected = 0;
+   uint32_t alias_id = 0;
+   uint64_t alias_iova = 0;
+
+   for (unsigned i = 0; i <= TU_KGSL_ALIAS_PLACEMENT_TRIES; i++) {
+      /* Once placement anywhere has failed to avoid a 4 GiB boundary, ask
+       * for the low 4 GiB, which has none inside it.
+       */
+      bool force_32bit = i == TU_KGSL_ALIAS_PLACEMENT_TRIES;
+      uint32_t id;
+      uint64_t iova;
+
+      if (!kgsl_alias_alloc(dev, bo->size, force_32bit, &id, &iova))
+         break;
+
+      if (!no_rollover || !kgsl_range_crosses_4g(iova, bo->size)) {
+         alias_id = id;
+         alias_iova = iova;
+         break;
+      }
+
+      if (force_32bit) {
+         kgsl_alias_free(dev, id);
+         break;
+      }
+
+      /* Hold on to the rejected range so that the next try lands elsewhere. */
+      rejected[num_rejected++] = id;
+   }
+
+   for (unsigned i = 0; i < num_rejected; i++)
+      kgsl_alias_free(dev, rejected[i]);
+
+   if (alias_id && kgsl_alias_bind(dev, alias_id, bo->gem_handle, bo->size,
+                                   KGSL_GPUMEM_RANGE_OP_BIND)) {
+      kgsl_alias_free(dev, alias_id);
+      alias_id = 0;
+   }
+
+   if (!alias_id) {
+      static uint32_t warned;
+      if (!p_atomic_xchg(&warned, 1))
+         mesa_logw("kgsl: cannot alias a command stream BO, using its own address");
+      return;
+   }
+
+   bo->kgsl_alias_id = alias_id;
+   bo->iova = alias_iova;
+}
+
+static void
+kgsl_bo_alias_finish(struct tu_device *dev, uint32_t alias_id,
+                     uint32_t bo_id, uint64_t size)
+{
+   kgsl_alias_bind(dev, alias_id, bo_id, size, KGSL_GPUMEM_RANGE_OP_UNBIND);
+   kgsl_alias_free(dev, alias_id);
+}
+
 static VkResult
 kgsl_bo_init(struct tu_device *dev,
              struct vk_object_base *base,
@@ -556,6 +693,10 @@ kgsl_bo_init(struct tu_device *dev,
 
    if (result != VK_SUCCESS)
       return result;
+
+   if (dev->kgsl_ib_alias && (flags & TU_BO_ALLOC_CMDSTREAM) && !lazy_vma &&
+       !(flags & TU_BO_ALLOC_REPLAYABLE))
+      kgsl_bo_alias_init(dev, bo, flags & TU_BO_ALLOC_NO_32B_ROLLOVER);
 
    *out_bo = bo;
 
@@ -794,9 +935,14 @@ kgsl_bo_finish(struct tu_device *dev, struct tu_bo *bo)
    struct kgsl_gpumem_free_id req = {
       .id = bo->gem_handle
    };
+   uint32_t alias_id = bo->kgsl_alias_id;
+   uint64_t size = bo->size;
 
    /* Tell sparse array that entry is free */
    memset(bo, 0, sizeof(*bo));
+
+   if (alias_id)
+      kgsl_bo_alias_finish(dev, alias_id, req.id, size);
 
    safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUMEM_FREE_ID, &req);
 }
@@ -2243,7 +2389,8 @@ kgsl_submit_add_entries(struct tu_device *device, void *_submit,
          .gpuaddr = entries[i].bo->iova + entries[i].offset,
          .size = entries[i].size,
          .flags = KGSL_CMDLIST_IB,
-         .id = entries[i].bo->gem_handle,
+         .id = entries[i].bo->kgsl_alias_id ? entries[i].bo->kgsl_alias_id
+                                            : entries[i].bo->gem_handle,
       };
    }
 }
@@ -3342,6 +3489,11 @@ kgsl_device_init(struct tu_device *dev)
 {
    dev->fd = dev->physical_device->local_fd;
    mtx_init(&dev->sparse_unbind_bo_mutex, mtx_plain);
+
+   dev->kgsl_ib_alias =
+      (dev->instance->drirc.misc.ib_alias || TU_DEBUG(IB_ALIAS)) &&
+      !TU_DEBUG(NO_IB_ALIAS) && dev->physical_device->info->chip >= 8 &&
+      dev->physical_device->has_sparse;
    return VK_SUCCESS;
 }
 

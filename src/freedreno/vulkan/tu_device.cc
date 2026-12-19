@@ -3456,14 +3456,16 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
       &device->pipeline_suballoc, device, 256 * 1024,
       static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_GPU_READ_ONLY |
                                           TU_BO_ALLOC_ALLOW_DUMP |
-                                          TU_BO_ALLOC_INTERNAL_RESOURCE),
+                                          TU_BO_ALLOC_INTERNAL_RESOURCE |
+                                          TU_BO_ALLOC_CMDSTREAM),
       "pipeline_suballoc");
    device->pipeline_suballoc.max_size = TU_SUBALLOC_MAX_SIZE;
    tu_bo_suballocator_init(
       &device->shader_suballoc, device, 128 * 1024,
       static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_GPU_READ_ONLY |
                                           TU_BO_ALLOC_ALLOW_DUMP |
-                                          TU_BO_ALLOC_INTERNAL_RESOURCE),
+                                          TU_BO_ALLOC_INTERNAL_RESOURCE |
+                                          TU_BO_ALLOC_CMDSTREAM),
       "shader_suballoc");
    device->shader_suballoc.max_size = TU_SUBALLOC_MAX_SIZE;
    if (is_kgsl(physical_device->instance)) {
@@ -3481,6 +3483,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
       os_page_size,
       static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_INTERNAL_RESOURCE |
                                           TU_BO_ALLOC_ALLOW_DUMP |
+                                          TU_BO_ALLOC_CMDSTREAM |
                                           tu_bo_ib1_flags(device)),
       "vis_stream_suballoc");
 

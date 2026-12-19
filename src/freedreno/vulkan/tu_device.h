@@ -427,6 +427,9 @@ struct tu_device
    struct tu_bo *sparse_unbind_bo;
    mtx_t sparse_unbind_bo_mutex;
 
+   /* KGSL: command-stream BOs are fetched through a virtual BO alias. */
+   bool kgsl_ib_alias;
+
    /* VkEvent BO suballocator.  Synchronized by event_mutex.
     */
    struct tu_suballocator event_suballoc;
