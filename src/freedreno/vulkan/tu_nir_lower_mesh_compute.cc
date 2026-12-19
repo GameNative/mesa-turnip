@@ -35,14 +35,34 @@ load_u32(nir_builder *b, nir_def *base, nir_def *offset, unsigned comps)
                                  .align_mul = 4);
 }
 
+/* ir3 writes every component of a global store whatever its write mask, so
+ * each contiguous run of written components becomes a store of its own.
+ */
+static void
+store_global(nir_builder *b, nir_def *value, nir_def *base, nir_def *offset,
+             unsigned write_mask, unsigned align_mul, unsigned align_offset)
+{
+   const unsigned comp_bytes = value->bit_size / 8;
+   write_mask &= nir_component_mask(value->num_components);
+   while (write_mask) {
+      int first, count;
+      u_bit_scan_consecutive_range(&write_mask, &first, &count);
+      nir_store_global_offset(b, nir_channels(b, value,
+                                              BITFIELD_RANGE(first, count)),
+                              base, nir_iadd_imm(b, offset, first * comp_bytes),
+                              .write_mask = nir_component_mask(count),
+                              .access = ACCESS_COHERENT,
+                              .align_mul = align_mul,
+                              .align_offset = (align_offset + first * comp_bytes) %
+                                              align_mul);
+   }
+}
+
 static void
 store_u32(nir_builder *b, nir_def *value, nir_def *base, nir_def *offset,
           unsigned write_mask)
 {
-   nir_store_global_offset(b, value, base, offset,
-                           .write_mask = write_mask,
-                           .access = ACCESS_COHERENT,
-                           .align_mul = 4);
+   store_global(b, value, base, offset, write_mask, 4, 0);
 }
 
 static nir_def *
@@ -406,13 +426,12 @@ lower_task_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return lower_barrier_modes(intr);
 
    case nir_intrinsic_store_task_payload: {
-      nir_store_global_offset(b, intr->src[0].ssa,
-                              const_ptr(b, TU_MESH_COMPUTE_TASK_PAYLOAD),
-                              payload_offset(b, ls, intr, 1),
-                              .write_mask = nir_intrinsic_write_mask(intr),
-                              .access = ACCESS_COHERENT,
-                              .align_mul = nir_intrinsic_align_mul(intr),
-                              .align_offset = nir_intrinsic_align_offset(intr));
+      store_global(b, intr->src[0].ssa,
+                   const_ptr(b, TU_MESH_COMPUTE_TASK_PAYLOAD),
+                   payload_offset(b, ls, intr, 1),
+                   nir_intrinsic_write_mask(intr),
+                   nir_intrinsic_align_mul(intr),
+                   nir_intrinsic_align_offset(intr));
       nir_instr_remove(&intr->instr);
       return true;
    }
