@@ -671,6 +671,10 @@ Some of these options will behave differently when toggled at runtime, for examp
 ``nolrz`` will still result in LRZ allocation which would not happen if the option
 was set in the environment variable.
 
+The file may also hold ``shading_rate=N`` and ``shading_rate_scope=gbuffer|scene``,
+which override the ``tu_force_shading_rate`` and ``tu_force_shading_rate_scope``
+options from the next render pass on.
+
 Autotune
 ^^^^^^^^
 
