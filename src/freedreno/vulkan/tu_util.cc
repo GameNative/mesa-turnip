@@ -108,10 +108,32 @@ const uint64_t tu_runtime_debug_flags =
 os_file_notifier_t tu_debug_notifier;
 struct tu_env tu_env;
 
+static int
+tu_env_parse_int(const char *str, const char *key)
+{
+   const char *s = strstr(str, key);
+   return s ? atoi(s + strlen(key)) : -1;
+}
+
+static void
+tu_env_parse_knobs(const char *str)
+{
+   int rate = str ? tu_env_parse_int(str, "shading_rate=") : -1;
+   int scene = -1;
+   const char *scope = str ? strstr(str, "shading_rate_scope=") : NULL;
+   if (scope) {
+      scope += strlen("shading_rate_scope=");
+      scene = !strncmp(scope, "scene", 5) ? 1 : 0;
+   }
+   tu_env.shading_rate.store(rate > 3 ? -1 : rate, std::memory_order_release);
+   tu_env.shading_rate_scene.store(scene, std::memory_order_release);
+}
+
 static uint64_t
 tu_env_get_file_flags(const char *path)
 {
    char *str = os_read_file(path, NULL);
+   tu_env_parse_knobs(str);
    if (str) {
       uint64_t flags = parse_debug_string(str, tu_debug_options);
       free(str);
@@ -127,6 +149,8 @@ tu_env_notify(
    uint64_t file_flags = 0;
    if (!deleted) {
       file_flags = tu_env_get_file_flags(path);
+   } else {
+      tu_env_parse_knobs(NULL);
    }
 
    uint64_t runtime_flags = file_flags & tu_runtime_debug_flags;
@@ -160,6 +184,8 @@ static void
 tu_env_init_once(void)
 {
    tu_env.start_debug = tu_env.debug = parse_debug_string(os_get_option("TU_DEBUG"), tu_debug_options);
+   tu_env.shading_rate = -1;
+   tu_env.shading_rate_scene = -1;
 
    if (TU_DEBUG(STARTUP))
       mesa_logi("TU_DEBUG=0x%" PRIx64, tu_env.debug.load());
@@ -171,6 +197,7 @@ tu_env_init_once(void)
       fd_rd_dump_env.flags |= FD_RD_DUMP_ENABLE;
 
    const char *debug_file = os_get_option("TU_DEBUG_FILE");
+   tu_env.debug_file = debug_file != NULL;
    if (debug_file) {
       if ((tu_env.debug & tu_runtime_debug_flags) != 0) {
          mesa_logw("TU_DEBUG_FILE is set (%s), but TU_DEBUG is also set. "

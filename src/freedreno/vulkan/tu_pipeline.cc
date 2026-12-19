@@ -5247,7 +5247,9 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
          VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
       DRAW_STATE_COND(fragment_shading_rate,
                       TU_DYNAMIC_STATE_A7XX_FRAGMENT_SHADING_RATE,
-                      attachments_valid && pipeline_contains_all_shader_state(pipeline),
+                      attachments_valid && pipeline_contains_all_shader_state(pipeline) &&
+                      !builder->device->instance->drirc.misc.force_shading_rate &&
+                      !tu_env.debug_file,
                       builder->graphics_state.fsr,
                       has_fsr_att,
                       pipeline->program.writes_shading_rate,
@@ -5331,30 +5333,50 @@ emit_draw_state(const struct vk_dynamic_graphics_state *dynamic_state,
    return !BITSET_IS_EMPTY(temp);
 }
 
-/* Coarse shading is only forced on single-sampled passes with several
- * color attachments and a depth attachment, which keeps it to geometry
- * passes such as G-buffer fills and away from UI and depth-only passes.
+/* Coarse shading is only forced on single-sampled draws that test or write
+ * depth into a depth attachment, which keeps it away from UI, post-processing
+ * and depth-only passes. The gbuffer scope also needs several color
+ * attachments.
  */
-static bool
+static uint32_t
 tu_force_coarse_shading(const struct tu_cmd_buffer *cmd,
                         const struct vk_fragment_shading_rate_state *fsr)
 {
+   int rate = tu_env.shading_rate.load(std::memory_order_acquire);
+   if (rate < 0)
+      rate = cmd->device->instance->drirc.misc.force_shading_rate;
+   if (!rate)
+      return 0;
+
    const struct tu_subpass *subpass = cmd->state.subpass;
+   const struct vk_depth_stencil_state *ds = &cmd->vk.dynamic_graphics_state.ds;
    if (!subpass || subpass->samples > VK_SAMPLE_COUNT_1_BIT ||
        !subpass->depth_used ||
+       !(ds->depth.test_enable || ds->depth.write_enable) ||
        subpass->fsr_attachment != VK_ATTACHMENT_UNUSED ||
        !cmd->state.pipeline_coarse_shading_ok ||
        cmd->state.pipeline_writes_shading_rate ||
        !vk_fragment_shading_rate_is_disabled(fsr))
-      return false;
+      return 0;
+
+   const VkExtent2D *extent = &cmd->state.render_areas[0].extent;
+   if (extent->width * extent->height < 640 * 360)
+      return 0;
+
+   int scene = tu_env.shading_rate_scene.load(std::memory_order_acquire);
+   if (scene < 0) {
+      const char *scope = cmd->device->instance->drirc.misc.force_shading_rate_scope;
+      scene = scope && !strcmp(scope, "scene");
+   }
+   if (scene)
+      return rate;
 
    uint32_t colors = 0;
    for (uint32_t i = 0; i < subpass->color_count; i++) {
       if (subpass->color_attachments[i].attachment != VK_ATTACHMENT_UNUSED)
          colors++;
    }
-   const VkExtent2D *extent = &cmd->state.render_areas[0].extent;
-   return colors >= 2 && extent->width * extent->height >= 640 * 360;
+   return colors >= 2 ? rate : 0;
 }
 
 template <chip CHIP>
@@ -5486,8 +5508,8 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
       const struct vk_fragment_shading_rate_state *fsr =
          &cmd->vk.dynamic_graphics_state.fsr;
       struct vk_fragment_shading_rate_state forced_fsr;
-      uint32_t force = cmd->device->instance->drirc.misc.force_shading_rate;
-      if (force && tu_force_coarse_shading(cmd, fsr)) {
+      uint32_t force = tu_force_coarse_shading(cmd, fsr);
+      if (force) {
          forced_fsr = *fsr;
          forced_fsr.fragment_size.width = (force & 2) ? 2 : 1;
          forced_fsr.fragment_size.height = (force & 1) ? 2 : 1;
@@ -5497,7 +5519,11 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
       }
       DRAW_STATE_COND(fragment_shading_rate,
                TU_DYNAMIC_STATE_A7XX_FRAGMENT_SHADING_RATE,
-               cmd->state.dirty & (TU_CMD_DIRTY_SUBPASS | TU_CMD_DIRTY_SHADING_RATE),
+               (cmd->state.dirty & (TU_CMD_DIRTY_SUBPASS | TU_CMD_DIRTY_SHADING_RATE)) ||
+               BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+                           MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) ||
+               BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+                           MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE),
                fsr,
                cmd->state.subpass->fsr_attachment != VK_ATTACHMENT_UNUSED,
                cmd->state.program->writes_shading_rate,

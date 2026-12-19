@@ -106,6 +106,12 @@ enum tu_debug_flags : uint64_t
 struct tu_env {
     std::atomic<uint64_t> debug;
     uint64_t start_debug;
+    /* Overrides of tu_force_shading_rate and its scope from TU_DEBUG_FILE,
+     * -1 when unset.
+     */
+    std::atomic<int> shading_rate;
+    std::atomic<int> shading_rate_scene;
+    bool debug_file;
 };
 
 extern struct tu_env tu_env;
