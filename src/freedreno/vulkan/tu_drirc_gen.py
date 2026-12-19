@@ -106,7 +106,7 @@ def declare_options():
           "Restrict subgroup size to 64 (instead of a max of 128) to work around games assuming desktop GPU 32/64 sizes",
           c_name="restrict_subgroup_size_64"),
         B("tu_advertise_wave32_compat", False,
-          "Report a minimum subgroup size of 32 for D3D12 games that check for Wave32 support at startup; shaders requiring a subgroup size of 32 still run at the base wave size",
+          "Support a subgroup size of 32 on GPUs whose wave is 64 invocations, for D3D12 games that need Wave32; each wave runs two subgroups",
           c_name="advertise_wave32_compat"),
         B("tu_emulate_second_queue", False,
           "Provide a second queue for applications that require it, like the Android framework",

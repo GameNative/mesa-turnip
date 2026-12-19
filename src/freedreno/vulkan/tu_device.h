@@ -255,6 +255,16 @@ struct tu_instance
 VK_DEFINE_HANDLE_CASTS(tu_instance, vk.base, VkInstance,
                        VK_OBJECT_TYPE_INSTANCE)
 
+/* tu_advertise_wave32_compat on a GPU whose base wave is 64: each wave holds
+ * two 32-invocation subgroups for shaders that require a subgroup size of 32.
+ */
+static inline bool
+tu_has_half_wave_subgroups(const struct tu_physical_device *device)
+{
+   return device->instance->drirc.misc.advertise_wave32_compat &&
+          device->info->threadsize_base == 64;
+}
+
 /* This struct defines the layout of the global_bo */
 struct tu6_global
 {

@@ -4288,7 +4288,14 @@ tu_shader_key_subgroup_size(struct tu_shader_key *key,
                             struct tu_device *dev)
 {
    enum ir3_wavesize_option api_wavesize, real_wavesize;
-   if (!dev->physical_device->expose_double_threadsize) {
+   if (!allow_varying_subgroup_size && subgroup_info &&
+       tu_has_half_wave_subgroups(dev->physical_device) &&
+       subgroup_info->requiredSubgroupSize ==
+          dev->compiler->info->threadsize_base / 2) {
+      /* Two subgroups per wave, see ir3_nir_lower_half_subgroups(). */
+      api_wavesize = IR3_HALF_OF_SINGLE;
+      real_wavesize = IR3_SINGLE_ONLY;
+   } else if (!dev->physical_device->expose_double_threadsize) {
       api_wavesize = IR3_SINGLE_ONLY;
       real_wavesize = IR3_SINGLE_ONLY;
    } else {
@@ -4297,11 +4304,6 @@ tu_shader_key_subgroup_size(struct tu_shader_key *key,
       } else {
          if (subgroup_info) {
             if (subgroup_info->requiredSubgroupSize == dev->compiler->info->threadsize_base) {
-               api_wavesize = IR3_SINGLE_ONLY;
-            } else if (dev->instance->drirc.misc.advertise_wave32_compat &&
-                       subgroup_info->requiredSubgroupSize <
-                          dev->compiler->info->threadsize_base) {
-               /* Only advertised for compatibility, compile at the base size. */
                api_wavesize = IR3_SINGLE_ONLY;
             } else {
                assert(subgroup_info->requiredSubgroupSize == dev->compiler->info->threadsize_base * 2);
