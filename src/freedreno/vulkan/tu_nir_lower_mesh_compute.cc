@@ -923,6 +923,10 @@ scan_records(nir_builder *b, nir_def *records, nir_def *n, bool draws)
       nir_def *in = nir_ult(b, i, n);
       nir_def *offset = nir_imul_imm(b, i, 16);
 
+      /* Values of the lanes past n, defined before the if. */
+      nir_def *zero = nir_imm_int(b, 0);
+      nir_def *zero_grid = nir_imm_zero(b, 3, 32);
+
       nir_push_if(b, in);
       nir_def *grid = NULL, *loaded;
       if (draws) {
@@ -934,9 +938,9 @@ scan_records(nir_builder *b, nir_def *records, nir_def *n, bool draws)
          loaded = load_u32(b, records, nir_iadd_imm(b, offset, 12), 1);
       }
       nir_pop_if(b, NULL);
-      nir_def *count = nir_if_phi(b, loaded, nir_imm_int(b, 0));
+      nir_def *count = nir_if_phi(b, loaded, zero);
       if (draws)
-         grid = nir_if_phi(b, grid, nir_imm_zero(b, 3, 32));
+         grid = nir_if_phi(b, grid, zero_grid);
 
       nir_def *carry = nir_load_var(b, carry_var);
       nir_def *prefix =

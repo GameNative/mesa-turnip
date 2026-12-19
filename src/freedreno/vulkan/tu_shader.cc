@@ -4489,6 +4489,11 @@ tu_mesh_compute_setup_create(struct tu_device *dev, struct tu_shader **shader,
 {
    nir_shader *nir = tu_mesh_compute_build_setup(
       ir3_get_compiler_options(dev->compiler), kind);
+   /* Compiled at the single wave size only. */
+   const unsigned wave = dev->compiler->info->threadsize_base;
+   nir->info.api_subgroup_size = wave;
+   nir->info.min_subgroup_size = wave;
+   nir->info.max_subgroup_size = wave;
 
    struct ir3_const_allocations const_allocs = {};
    const_allocs.max_const_offset_vec4 = TU_MESH_COMPUTE_CONST_VEC4;
