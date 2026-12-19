@@ -797,7 +797,10 @@ tu_mesh_compute_build_vs(const nir_shader_compiler_options *options,
 
 /* Driver-built shaders of the call setup. */
 
-#define SETUP_LANES 1
+/* One workgroup that fits in one subgroup at every wave size, so that
+ * subgroup scans cover it whole.
+ */
+#define SETUP_LANES 32
 
 static nir_def *
 control_dword(nir_builder *b, nir_def *control, unsigned dword)
@@ -876,7 +879,8 @@ launch_count(nir_builder *b, nir_def *grid)
 static nir_def *
 scan_records(nir_builder *b, nir_def *records, nir_def *n, bool draws)
 {
-   nir_def *lane = nir_load_local_invocation_index(b);
+   /* Scans run in subgroup invocation order. */
+   nir_def *lane = nir_load_subgroup_invocation(b);
    nir_variable *base_var =
       nir_local_variable_create(b->impl, glsl_uint_type(), "base");
    nir_variable *carry_var =
