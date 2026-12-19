@@ -3351,7 +3351,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
 
    struct tu6_global *global = NULL;
    uint32_t global_size = sizeof(struct tu6_global);
-   struct vk_pipeline_cache_create_info pcc_info = { };
+   /* The internal cache only finds shaders that are still alive; it does not
+    * keep every shader of the device's lifetime around.
+    */
+   struct vk_pipeline_cache_create_info pcc_info = {
+      .weak_ref = true,
+   };
 
    for (unsigned i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
       const VkDeviceQueueCreateInfo *queue_create =

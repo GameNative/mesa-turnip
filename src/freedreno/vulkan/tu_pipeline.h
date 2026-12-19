@@ -87,14 +87,32 @@ enum ir3_push_consts_type
 tu_push_consts_type(const struct tu_pipeline_layout *layout,
                     const struct ir3_compiler *compiler);
 
+/* The const states live in the pipeline's shaders, which it holds
+ * references to. Unused stages have none and read as all zero.
+ */
 struct tu_program_descriptor_linkage
 {
-   struct ir3_const_state const_state;
+   const struct ir3_const_state *const_state;
 
    uint32_t constlen;
 
-   struct tu_const_state tu_const_state;
+   const struct tu_const_state *tu_const_state;
 };
+
+extern const struct ir3_const_state tu_empty_ir3_const_state;
+extern const struct tu_const_state tu_empty_tu_const_state;
+
+static inline const struct ir3_const_state *
+tu_link_ir3_const_state(const struct tu_program_descriptor_linkage *link)
+{
+   return link->const_state ? link->const_state : &tu_empty_ir3_const_state;
+}
+
+static inline const struct tu_const_state *
+tu_link_tu_const_state(const struct tu_program_descriptor_linkage *link)
+{
+   return link->tu_const_state ? link->tu_const_state : &tu_empty_tu_const_state;
+}
 
 struct tu_program_state
 {

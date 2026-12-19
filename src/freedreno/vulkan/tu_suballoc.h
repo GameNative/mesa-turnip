@@ -60,6 +60,11 @@ void *
 tu_suballoc_bo_map(struct tu_suballoc_bo *bo);
 
 void
+tu_suballoc_bo_trim(struct tu_suballocator *suballoc,
+                    struct tu_suballoc_bo *suballoc_bo,
+                    uint32_t used_size);
+
+void
 tu_suballoc_bo_free(struct tu_suballocator *suballoc, struct tu_suballoc_bo *bo);
 
 #endif /* TU_SUBALLOC_H */

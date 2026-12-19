@@ -258,6 +258,23 @@ void
 tu_cs_init_suballoc(struct tu_cs *cs, struct tu_device *device,
                     struct tu_suballoc_bo *bo);
 
+/* Bytes written to a CS set up with tu_cs_init_suballoc() over the given
+ * mapped suballocation, or false if it no longer writes only into it.
+ * cs->start moves with each sub-stream, so the suballocation's own start is
+ * the base.
+ */
+static inline bool
+tu_cs_suballoc_used_size(const struct tu_cs *cs, const uint32_t *start,
+                         uint32_t size, uint32_t *used)
+{
+   if (cs->read_only.bo_count || cs->read_write.bo_count ||
+       cs->cur < start || cs->cur > start + size / 4)
+      return false;
+
+   *used = (cs->cur - start) * sizeof(uint32_t);
+   return true;
+}
+
 void
 tu_cs_finish(struct tu_cs *cs);
 

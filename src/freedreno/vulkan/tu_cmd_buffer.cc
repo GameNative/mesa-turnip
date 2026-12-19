@@ -8662,15 +8662,15 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
             continue;
          const struct tu_program_descriptor_linkage *link =
             &cmd->state.program->link[type];
-         tu6_emit_per_stage_push_consts(&cs, &link->tu_const_state,
-                                        &link->const_state,
+         tu6_emit_per_stage_push_consts(&cs, tu_link_tu_const_state(link),
+                                        tu_link_ir3_const_state(link),
                                         static_cast<mesa_shader_stage>(type),
                                         cmd->push_constants);
-         tu_emit_inline_ubo(&cs, &link->tu_const_state,
-                            &link->const_state, link->constlen,
+         tu_emit_inline_ubo(&cs, tu_link_tu_const_state(link),
+                            tu_link_ir3_const_state(link), link->constlen,
                             static_cast<mesa_shader_stage>(type), descriptors);
-         tu_emit_bindless_base_addresses(&cs, &link->tu_const_state,
-                                         &link->const_state,
+         tu_emit_bindless_base_addresses(&cs, tu_link_tu_const_state(link),
+                                         tu_link_ir3_const_state(link),
                                          static_cast<mesa_shader_stage>(type),
                                          descriptors);
       }
@@ -8921,7 +8921,7 @@ fs_params_offset(struct tu_cmd_buffer *cmd)
 {
    const struct tu_program_descriptor_linkage *link =
       &cmd->state.program->link[MESA_SHADER_FRAGMENT];
-   const struct ir3_const_state *const_state = &link->const_state;
+   const struct ir3_const_state *const_state = tu_link_ir3_const_state(link);
 
    if (const_state->num_driver_params <= IR3_DP_FS_DYNAMIC)
       return 0;
@@ -8940,7 +8940,7 @@ fs_params_size(struct tu_cmd_buffer *cmd)
 {
    const struct tu_program_descriptor_linkage *link =
       &cmd->state.program->link[MESA_SHADER_FRAGMENT];
-   const struct ir3_const_state *const_state = &link->const_state;
+   const struct ir3_const_state *const_state = tu_link_ir3_const_state(link);
 
    return DIV_ROUND_UP(const_state->num_driver_params - IR3_DP_FS_DYNAMIC, 4);
 }
@@ -9564,7 +9564,7 @@ vs_params_offset(struct tu_cmd_buffer *cmd)
 {
    const struct tu_program_descriptor_linkage *link =
       &cmd->state.program->link[MESA_SHADER_VERTEX];
-   const struct ir3_const_state *const_state = &link->const_state;
+   const struct ir3_const_state *const_state = tu_link_ir3_const_state(link);
 
    uint32_t param_offset =
       const_state->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
@@ -13482,8 +13482,8 @@ tu_dgc_emit_push_consts(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
          ir_const_state =
             cmd->state.shaders[MESA_SHADER_COMPUTE]->variant->const_state;
       } else {
-         const_state = &cmd->state.program->link[stage].tu_const_state;
-         ir_const_state = &cmd->state.program->link[stage].const_state;
+         const_state = tu_link_tu_const_state(&cmd->state.program->link[stage]);
+         ir_const_state = tu_link_ir3_const_state(&cmd->state.program->link[stage]);
       }
 
       if (const_state->push_consts.type != IR3_PUSH_CONSTS_PER_STAGE ||
