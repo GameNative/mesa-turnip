@@ -454,7 +454,8 @@ kgsl_alias_free(struct tu_device *dev, uint32_t alias_id)
    safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUOBJ_FREE, &req);
 }
 
-static bool
+/* Returns 0 or the errno of the failing ioctl. */
+static int
 kgsl_alias_alloc(struct tu_device *dev, uint64_t size, bool force_32bit,
                  uint32_t *out_id, uint64_t *out_iova)
 {
@@ -466,7 +467,7 @@ kgsl_alias_alloc(struct tu_device *dev, uint64_t size, bool force_32bit,
 
    if (safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUOBJ_ALLOC,
                   &req))
-      return false;
+      return errno;
 
    struct kgsl_gpumem_get_info info = {
       .id = req.id,
@@ -474,13 +475,14 @@ kgsl_alias_alloc(struct tu_device *dev, uint64_t size, bool force_32bit,
 
    if (safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUMEM_GET_INFO,
                   &info)) {
+      int err = errno;
       kgsl_alias_free(dev, req.id);
-      return false;
+      return err;
    }
 
    *out_id = req.id;
    *out_iova = info.gpuaddr;
-   return true;
+   return 0;
 }
 
 static bool
@@ -502,6 +504,8 @@ kgsl_bo_alias_init(struct tu_device *dev, struct tu_bo *bo, bool no_rollover)
    unsigned num_rejected = 0;
    uint32_t alias_id = 0;
    uint64_t alias_iova = 0;
+   const char *failed = "placement below 4 GiB";
+   int err = 0;
 
    for (unsigned i = 0; i <= TU_KGSL_ALIAS_PLACEMENT_TRIES; i++) {
       /* Once placement anywhere has failed to avoid a 4 GiB boundary, ask
@@ -511,8 +515,11 @@ kgsl_bo_alias_init(struct tu_device *dev, struct tu_bo *bo, bool no_rollover)
       uint32_t id;
       uint64_t iova;
 
-      if (!kgsl_alias_alloc(dev, bo->size, force_32bit, &id, &iova))
+      err = kgsl_alias_alloc(dev, bo->size, force_32bit, &id, &iova);
+      if (err) {
+         failed = "GPUOBJ_ALLOC";
          break;
+      }
 
       if (!no_rollover || !kgsl_range_crosses_4g(iova, bo->size)) {
          alias_id = id;
@@ -534,14 +541,19 @@ kgsl_bo_alias_init(struct tu_device *dev, struct tu_bo *bo, bool no_rollover)
 
    if (alias_id && kgsl_alias_bind(dev, alias_id, bo->gem_handle, bo->size,
                                    KGSL_GPUMEM_RANGE_OP_BIND)) {
+      err = errno;
+      failed = "GPUMEM_BIND_RANGES";
       kgsl_alias_free(dev, alias_id);
       alias_id = 0;
    }
 
    if (!alias_id) {
       static uint32_t warned;
-      if (!p_atomic_xchg(&warned, 1))
-         mesa_logw("kgsl: cannot alias a command stream BO, using its own address");
+      if (!p_atomic_xchg(&warned, 1)) {
+         mesa_logw("kgsl: command stream BO alias failed at %s (%s), "
+                   "using the BO's own address",
+                   failed, err ? strerror(err) : "no fit");
+      }
       return;
    }
 
