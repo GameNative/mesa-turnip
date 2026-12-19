@@ -6195,7 +6195,11 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
    if (pipeline->program.writes_shading_rate !=
           cmd->state.pipeline_writes_shading_rate ||
        pipeline->program.reads_shading_rate !=
-          cmd->state.pipeline_reads_shading_rate) {
+          cmd->state.pipeline_reads_shading_rate ||
+       pipeline->program.coarse_shading_ok !=
+          cmd->state.pipeline_coarse_shading_ok) {
+      cmd->state.pipeline_coarse_shading_ok =
+         pipeline->program.coarse_shading_ok;
       cmd->state.pipeline_writes_shading_rate =
          pipeline->program.writes_shading_rate;
       cmd->state.pipeline_reads_shading_rate =

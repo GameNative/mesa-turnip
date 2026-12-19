@@ -3229,6 +3229,17 @@ tu_pipeline_set_linkage(struct tu_program_descriptor_linkage *link,
    link->constlen = v->constlen;
 }
 
+static bool
+tu_fs_allows_coarse_shading(const struct ir3_shader_variant *fs,
+                            const struct tu_shader *shader)
+{
+   return fs && shader && !fs->empty && !fs->fragcoord_compmask &&
+          !fs->sample_shading && !fs->post_depth_coverage &&
+          !fs->writes_pos && !fs->writes_smask && !fs->writes_stencilref &&
+          !fs->no_earlyz && !fs->has_kill && !fs->reads_shading_rate &&
+          !shader->fs.uses_interlock;
+}
+
 template <chip CHIP>
 static void
 tu_emit_program_state(struct tu_cs *sub_cs,
@@ -3371,6 +3382,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
          prog->per_layer_viewport;
       prog->writes_shading_rate = l->writes_shading_rate;
       prog->reads_shading_rate = fs->reads_shading_rate;
+      prog->coarse_shading_ok = tu_fs_allows_coarse_shading(fs, fs_shader);
       return;
    }
 
@@ -3432,6 +3444,8 @@ tu_emit_program_state(struct tu_cs *sub_cs,
       prog->per_layer_viewport;
    prog->writes_shading_rate = last_variant->writes_shading_rate;
    prog->reads_shading_rate = fs->reads_shading_rate;
+   prog->coarse_shading_ok =
+      tu_fs_allows_coarse_shading(fs, shaders[MESA_SHADER_FRAGMENT]);
 }
 
 static const enum mesa_vk_dynamic_graphics_state tu_vertex_input_state[] = {
@@ -5317,6 +5331,32 @@ emit_draw_state(const struct vk_dynamic_graphics_state *dynamic_state,
    return !BITSET_IS_EMPTY(temp);
 }
 
+/* Coarse shading is only forced on single-sampled passes with several
+ * color attachments and a depth attachment, which keeps it to geometry
+ * passes such as G-buffer fills and away from UI and depth-only passes.
+ */
+static bool
+tu_force_coarse_shading(const struct tu_cmd_buffer *cmd,
+                        const struct vk_fragment_shading_rate_state *fsr)
+{
+   const struct tu_subpass *subpass = cmd->state.subpass;
+   if (!subpass || subpass->samples > VK_SAMPLE_COUNT_1_BIT ||
+       !subpass->depth_used ||
+       subpass->fsr_attachment != VK_ATTACHMENT_UNUSED ||
+       !cmd->state.pipeline_coarse_shading_ok ||
+       cmd->state.pipeline_writes_shading_rate ||
+       !vk_fragment_shading_rate_is_disabled(fsr))
+      return false;
+
+   uint32_t colors = 0;
+   for (uint32_t i = 0; i < subpass->color_count; i++) {
+      if (subpass->color_attachments[i].attachment != VK_ATTACHMENT_UNUSED)
+         colors++;
+   }
+   const VkExtent2D *extent = &cmd->state.render_areas[0].extent;
+   return colors >= 2 && extent->width * extent->height >= 640 * 360;
+}
+
 template <chip CHIP>
 uint32_t
 tu_emit_draw_state(struct tu_cmd_buffer *cmd)
@@ -5443,10 +5483,22 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
               &cmd->vk.dynamic_graphics_state.cb);
 
    if (cmd->device->physical_device->info->props.has_attachment_shading_rate) {
+      const struct vk_fragment_shading_rate_state *fsr =
+         &cmd->vk.dynamic_graphics_state.fsr;
+      struct vk_fragment_shading_rate_state forced_fsr;
+      uint32_t force = cmd->device->instance->drirc.misc.force_shading_rate;
+      if (force && tu_force_coarse_shading(cmd, fsr)) {
+         forced_fsr = *fsr;
+         forced_fsr.fragment_size.width = (force & 2) ? 2 : 1;
+         forced_fsr.fragment_size.height = (force & 1) ? 2 : 1;
+         forced_fsr.combiner_ops[0] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+         forced_fsr.combiner_ops[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+         fsr = &forced_fsr;
+      }
       DRAW_STATE_COND(fragment_shading_rate,
                TU_DYNAMIC_STATE_A7XX_FRAGMENT_SHADING_RATE,
                cmd->state.dirty & (TU_CMD_DIRTY_SUBPASS | TU_CMD_DIRTY_SHADING_RATE),
-               &cmd->vk.dynamic_graphics_state.fsr,
+               fsr,
                cmd->state.subpass->fsr_attachment != VK_ATTACHMENT_UNUSED,
                cmd->state.program->writes_shading_rate,
                cmd->state.program->reads_shading_rate);

@@ -163,6 +163,7 @@ struct tu_program_state
 
       bool writes_shading_rate;
       bool reads_shading_rate;
+      bool coarse_shading_ok;
       bool uses_ray_intersection;
 };
 
