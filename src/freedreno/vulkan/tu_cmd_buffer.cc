@@ -12084,14 +12084,8 @@ tu_mesh_compute_draw_direct(struct tu_cmd_buffer *cmd, uint32_t x, uint32_t y,
    const uint64_t max_capacity =
       (256ull << 20) / (16 + l->payload_stride) - 1;
    uint32_t capacity = MIN2(total, max_capacity);
-   if (capacity < total) {
-      static bool warned;
-      if (!warned) {
-         warned = true;
-         mesa_logw("turnip: a compute mesh draw has %" PRIu64 " task "
-                   "workgroups, only %u are run", total, capacity);
-      }
-   }
+   if (capacity < total)
+      tu_mesh_compute_report_overflow(cmd->device);
 
    if (!tu_mesh_compute_draw_begin<CHIP>(cmd, cs, &d, capacity, chunk))
       return;

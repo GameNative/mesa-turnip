@@ -123,7 +123,7 @@ def declare_options():
           "Disable mesh and task shaders for applications requiring the ordinary graphics path",
           c_name="disable_mesh_shader"),
         B("tu_compute_mesh_shader", False,
-          "Execute mesh and task shaders through compute and generated vertex stages (currently has no effect)",
+          "Expose mesh and task shaders on A8XX through compute dispatches and generated vertex shaders, taking precedence over the AQE path",
           c_name="compute_mesh_shader"),
         B("tu_native_mesh_shader", False,
           "Expose mesh and task shaders through the A8XX AQE",
