@@ -937,8 +937,10 @@ tu_get_features(struct tu_physical_device *pdevice,
       tu_has_fragment_shader_interlock(pdevice);
    features->fragmentShaderPixelInterlock =
       tu_has_fragment_shader_interlock(pdevice);
-   features->fragmentShaderShadingRateInterlock =
-      tu_has_fragment_shader_interlock(pdevice);
+   /* Ordering is only provided between overlapping primitives, which does
+    * not cover coarse fragments.
+    */
+   features->fragmentShaderShadingRateInterlock = false;
 
    /* VK_EXT_device_generated_commands */
    features->deviceGeneratedCommands =
@@ -1626,8 +1628,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->fragmentShadingRateWithSampleMask = true;
    props->fragmentShadingRateWithShaderSampleMask = true;
    props->fragmentShadingRateWithConservativeRasterization = true;
-   props->fragmentShadingRateWithFragmentShaderInterlock =
-      tu_has_fragment_shader_interlock(pdevice);
+   props->fragmentShadingRateWithFragmentShaderInterlock = false;
    props->fragmentShadingRateWithCustomSampleLocations = true;
    props->fragmentShadingRateStrictMultiplyCombiner = true;
 
