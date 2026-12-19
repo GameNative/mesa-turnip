@@ -5841,8 +5841,18 @@ tu_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
                         const VkPushConstantsInfoKHR *pPushConstantsInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   memcpy(reinterpret_cast<char *>(cmd->push_constants) + pPushConstantsInfo->offset,
-          pPushConstantsInfo->pValues, pPushConstantsInfo->size);
+   char *dst = reinterpret_cast<char *>(cmd->push_constants) +
+               pPushConstantsInfo->offset;
+
+   /* The uploaded constants always match push_constants unless
+    * TU_CMD_DIRTY_SHADER_CONSTS is set, so pushing the same values again
+    * changes nothing. Skipped with TU_DEBUG=pushconstdedup.
+    */
+   if (TU_DEBUG(PUSH_CONST_DEDUP) &&
+       memcmp(dst, pPushConstantsInfo->pValues, pPushConstantsInfo->size) == 0)
+      return;
+
+   memcpy(dst, pPushConstantsInfo->pValues, pPushConstantsInfo->size);
    cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
 }
 
