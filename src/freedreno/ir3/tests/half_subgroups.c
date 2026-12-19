@@ -3,10 +3,13 @@
  */
 
 /* Compiles a compute shader with half-wave subgroups for A830 and checks the
- * NIR that ir3 produces: full reductions and scans run once per half in an
- * if/else on a bit of the lane index, the phis after it are divergent, and
- * broadcast-first and shuffle read with wave-uniform indices. The whole
- * variant is then compiled to make sure the backend accepts it.
+ * NIR that ir3 produces: full reductions and scans run twice over the whole
+ * wave, never under control flow that depends on the lane half, each on the
+ * value of one half with the other half set to the identity, and
+ * broadcast-first and shuffle read with wave-uniform indices. Part of the
+ * upper half returns early and one reduction sits in user control flow, as
+ * in the device smoke test. The whole variant is then compiled to make sure
+ * the backend accepts it.
  */
 
 #include <stdio.h>
@@ -38,16 +41,30 @@ build_shader(struct ir3_compiler *compiler)
    b.shader->info.workgroup_size[2] = 1;
 
    nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *dead = nir_iand(&b, nir_uge_imm(&b, x, 32),
+                            nir_ieq_imm(&b, nir_umod_imm(&b, x, 3), 0));
+   nir_push_if(&b, nir_inot(&b, dead));
    nir_def *id = nir_iand_imm(
       &b, nir_iadd_imm(&b, nir_load_subgroup_invocation(&b), 1), 31);
 
    nir_def *vals[] = {
       nir_reduce(&b, x, .reduction_op = nir_op_iadd),
       nir_exclusive_scan(&b, x, .reduction_op = nir_op_iadd),
+      nir_inclusive_scan(&b, x, .reduction_op = nir_op_iadd),
       nir_read_first_invocation(&b, x),
       nir_shuffle(&b, x, id),
       nir_read_invocation(&b, x, nir_imm_int(&b, 3)),
+      NULL,
    };
+
+   nir_push_if(&b, nir_ult_imm(&b, nir_load_subgroup_invocation(&b), 16));
+   nir_def *then_val = nir_reduce(&b, x,
+                                  .reduction_op = nir_op_iadd);
+   nir_push_else(&b, NULL);
+   nir_def *else_val = nir_reduce(&b, nir_iadd_imm(&b, x, 2),
+                                  .reduction_op = nir_op_iadd);
+   nir_pop_if(&b, NULL);
+   vals[ARRAY_SIZE(vals) - 1] = nir_if_phi(&b, then_val, else_val);
 
    nir_def *base = nir_iadd(
       &b, nir_imm_int64(&b, 0x100000),
@@ -56,6 +73,7 @@ build_shader(struct ir3_compiler *compiler)
       nir_store_global(&b, vals[i], nir_iadd_imm(&b, base, 4 * i),
                        .align_mul = 4);
    }
+   nir_pop_if(&b, NULL);
 
    return b.shader;
 }
@@ -101,7 +119,8 @@ is_lane_half_test(nir_def *cond)
 }
 
 static void
-check_split(nir_shader *s, nir_intrinsic_op op, const char *name)
+check_per_half(nir_shader *s, nir_intrinsic_op op, const char *name,
+               unsigned expected)
 {
    unsigned count = 0;
    nir_foreach_function_impl (impl, s) {
@@ -110,29 +129,26 @@ check_split(nir_shader *s, nir_intrinsic_op op, const char *name)
             if (instr->type != nir_instr_type_intrinsic ||
                 nir_instr_as_intrinsic(instr)->intrinsic != op)
                continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             count++;
 
-            nir_cf_node *parent = block->cf_node.parent;
-            CHECK(parent->type == nir_cf_node_if, "%s outside an if", name);
-            if (parent->type != nir_cf_node_if)
-               continue;
-            nir_if *nif = nir_cf_node_as_if(parent);
-            CHECK(is_lane_half_test(nif->condition.ssa),
-                  "%s: if condition is not a lane-index half test", name);
-            CHECK(nif->condition.ssa->divergent, "%s: if is not divergent",
-                  name);
+            for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+               if (n->type == nir_cf_node_if)
+                  CHECK(!is_lane_half_test(nir_cf_node_as_if(n)->condition.ssa),
+                        "%s under an if on the lane half", name);
+            }
 
-            nir_block *after = nir_cf_node_as_block(nir_cf_node_next(parent));
-            bool divergent_phi = false;
-            nir_foreach_phi (phi, after)
-               divergent_phi |= phi->def.divergent;
-            CHECK(divergent_phi, "%s: no divergent phi after the if", name);
+            nir_alu_instr *sel = nir_def_as_alu_or_null(intr->src[0].ssa);
+            CHECK(sel && sel->op == nir_op_bcsel &&
+                     is_lane_half_test(sel->src[0].src.ssa),
+                  "%s source is not selected by the lane half", name);
          }
       }
    }
-   CHECK(count == 2, "%s: expected one copy per half, found %u", name, count);
-   printf("%s: %u copies, each in a divergent if on the lane half\n", name,
-          count);
+   CHECK(count == expected, "%s: expected %u, found %u", name, expected,
+         count);
+   printf("%s: %u, none under lane-half control flow, each on one half\n",
+          name, count);
 }
 
 static void
@@ -194,8 +210,11 @@ main(int argc, char **argv)
    if (argc > 1)
       nir_print_shader(shader->nir, stdout);
 
-   check_split(shader->nir, nir_intrinsic_reduce, "reduce");
-   check_split(shader->nir, nir_intrinsic_exclusive_scan, "exclusive_scan");
+   check_per_half(shader->nir, nir_intrinsic_reduce, "reduce", 6);
+   check_per_half(shader->nir, nir_intrinsic_exclusive_scan, "exclusive_scan",
+                  2);
+   check_per_half(shader->nir, nir_intrinsic_inclusive_scan, "inclusive_scan",
+                  2);
    check_reads(shader->nir);
 
    ir3_shader_destroy(shader);
