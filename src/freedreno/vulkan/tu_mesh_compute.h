@@ -173,6 +173,8 @@ enum tu_mesh_compute_setup {
    TU_MESH_COMPUTE_SETUP_TASKS,
    /* Advance to the next chunk. */
    TU_MESH_COMPUTE_SETUP_ADVANCE,
+   /* Does nothing; runs the pending draw states before the first pass. */
+   TU_MESH_COMPUTE_SETUP_NOP,
    TU_MESH_COMPUTE_SETUP_COUNT_KINDS,
 };
 

@@ -11759,6 +11759,116 @@ tu_mesh_compute_barrier(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
 }
 
+/* One compute pass reading the graphics descriptors. params go to the first
+ * const registers.
+ */
+template <chip CHIP>
+static void
+tu_mesh_compute_dispatch(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                         const struct tu_shader *shader, bool api_shader,
+                         const uint32_t *params, unsigned param_dwords,
+                         const struct tu_dispatch_info *info)
+{
+   const struct ir3_shader_variant *v = shader->variant;
+   struct tu_descriptor_state *descriptors =
+      tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+
+   tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
+
+   /* The program state is copied: the draw CS calls no IBs of its own. */
+   tu_cs_reserve(cs, shader->state.size);
+   tu_cs_emit_array(cs, shader->state_map, shader->state.size);
+
+   if (api_shader) {
+      tu_emit_cs_consts<CHIP>(cmd, cs, shader, descriptors);
+      tu6_emit_dynamic_offset(cs, v, shader, cmd->state.program);
+   }
+
+   tu_emit_compute_driver_params<CHIP>(cmd, cs, v, info);
+
+   if (descriptors->max_sets_bound > 0) {
+      tu_cs_emit_pkt4(cs, __SP_CS_BINDLESS_BASE_DESCRIPTOR<CHIP>(0, {}).reg,
+                      2 * descriptors->max_sets_bound);
+      tu_cs_emit_array(cs, reinterpret_cast<const uint32_t *>(descriptors->set_iova),
+                       2 * descriptors->max_sets_bound);
+      if (CHIP == A6XX) {
+         tu_cs_emit_pkt4(cs, REG_A6XX_HLSQ_CS_BINDLESS_BASE(0),
+                         2 * descriptors->max_sets_bound);
+         tu_cs_emit_array(cs, reinterpret_cast<const uint32_t *>(descriptors->set_iova),
+                          2 * descriptors->max_sets_bound);
+      }
+   }
+   if (descriptors->max_dynamic_offset_size) {
+      int reserved_set_idx = cmd->device->physical_device->reserved_set_idx;
+      assert(reserved_set_idx >= 0);
+      tu_cs_emit_pkt4(cs, __SP_CS_BINDLESS_BASE_DESCRIPTOR<CHIP>(reserved_set_idx, {}).reg, 2);
+      tu_cs_emit_qw(cs, descriptors->set_iova[reserved_set_idx]);
+      if (CHIP == A6XX) {
+         tu_cs_emit_pkt4(cs, REG_A6XX_HLSQ_CS_BINDLESS_BASE(reserved_set_idx * 2), 2);
+         tu_cs_emit_qw(cs, descriptors->set_iova[reserved_set_idx]);
+      }
+   }
+   tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+      .cs_bindless = CHIP == A6XX ? 0x1f : 0xff));
+
+   const uint16_t *local_size = v->local_size;
+   const uint32_t *num_groups = info->blocks;
+   if (CHIP >= A7XX) {
+      tu_cs_emit_regs(cs, tu_cs_wge_cntl<CHIP>(cmd->device, v,
+                                               info->indirect ? NULL : num_groups));
+   }
+   tu_cs_emit_regs(cs,
+                   SP_CS_NDRANGE_0(CHIP, .kerneldim = 3,
+                                         .localsizex = local_size[0] - 1,
+                                         .localsizey = local_size[1] - 1,
+                                         .localsizez = local_size[2] - 1),
+                   SP_CS_NDRANGE_1(CHIP, .globalsize_x = local_size[0] * num_groups[0]),
+                   SP_CS_NDRANGE_2(CHIP, .globaloff_x = 0),
+                   SP_CS_NDRANGE_3(CHIP, .globalsize_y = local_size[1] * num_groups[1]),
+                   SP_CS_NDRANGE_4(CHIP, .globaloff_y = 0),
+                   SP_CS_NDRANGE_5(CHIP, .globalsize_z = local_size[2] * num_groups[2]),
+                   SP_CS_NDRANGE_6(CHIP, .globaloff_z = 0));
+   if (CHIP >= A7XX) {
+      tu_cs_emit_regs(cs,
+                      SP_CS_NDRANGE_7(CHIP, .localsizex = local_size[0] - 1,
+                                            .localsizey = local_size[1] - 1,
+                                            .localsizez = local_size[2] - 1));
+   }
+
+   /* The params are loaded last, after the driver params (whose events
+    * may switch the register context) and every SP_UPDATE_CNTL write.
+    */
+   assert(DIV_ROUND_UP(param_dwords, 4) <= TU_MESH_COMPUTE_CONST_VEC4);
+   const unsigned units = TU_MESH_COMPUTE_CONST_VEC4;
+   tu_cs_emit_pkt7(cs, CP_LOAD_STATE6_FRAG, 3 + 4 * units);
+   tu_cs_emit(cs, CP_LOAD_STATE6_0_DST_OFF(0) |
+                  CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+                  CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
+                  CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER) |
+                  CP_LOAD_STATE6_0_NUM_UNIT(units));
+   tu_cs_emit(cs, 0);
+   tu_cs_emit(cs, 0);
+   for (unsigned i = 0; i < 4 * units; i++)
+      tu_cs_emit(cs, i < param_dwords ? params[i] : 0);
+
+   if (info->indirect) {
+      tu_cs_emit_pkt7(cs, CP_EXEC_CS_INDIRECT, 4);
+      tu_cs_emit(cs, 0x00000000);
+      tu_cs_emit_qw(cs, info->indirect);
+      tu_cs_emit(cs, A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEX(local_size[0] - 1) |
+                     A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY(local_size[1] - 1) |
+                     A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ(local_size[2] - 1));
+   } else {
+      tu_cs_emit_pkt7(cs, CP_EXEC_CS, 4);
+      tu_cs_emit(cs, 0x00000000);
+      tu_cs_emit(cs, CP_EXEC_CS_1_NGROUPS_X(num_groups[0]));
+      tu_cs_emit(cs, CP_EXEC_CS_2_NGROUPS_Y(num_groups[1]));
+      tu_cs_emit(cs, CP_EXEC_CS_3_NGROUPS_Z(num_groups[2]));
+   }
+
+   tu_mesh_compute_barrier<CHIP>(cmd, cs);
+}
+
 /* Prepares the memory and the graphics state of a call. */
 template <chip CHIP>
 static bool
@@ -11863,6 +11973,17 @@ tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_cs_emit(cs, d->payload - d->overflow);
    tu_mesh_compute_barrier<CHIP>(cmd, cs);
 
+   /* On A8XX the draw states set above run as part of the next CP_EXEC_CS,
+    * and their SP_UPDATE_CNTL writes can drop constants loaded right before
+    * it (see tu6_emit_program_config()). A dispatch that reads no constants
+    * takes them first.
+    */
+   struct tu_dispatch_info nop = {};
+   nop.blocks[0] = nop.blocks[1] = nop.blocks[2] = 1;
+   tu_mesh_compute_dispatch<CHIP>(
+      cmd, cs, cmd->device->mesh_compute_setup[TU_MESH_COMPUTE_SETUP_NOP],
+      false, NULL, 0, &nop);
+
    return true;
 }
 
@@ -11886,118 +12007,6 @@ tu_mesh_compute_draw_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
 
    trace_end_draw(&cmd->rp_trace, cs);
-}
-
-/* One compute pass reading the graphics descriptors. params go to the first
- * const registers.
- */
-template <chip CHIP>
-static void
-tu_mesh_compute_dispatch(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
-                         const struct tu_shader *shader, bool api_shader,
-                         const uint32_t *params, unsigned param_dwords,
-                         const struct tu_dispatch_info *info)
-{
-   const struct ir3_shader_variant *v = shader->variant;
-   struct tu_descriptor_state *descriptors =
-      tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
-
-   tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
-
-   /* The program state is copied: the draw CS calls no IBs of its own. */
-   tu_cs_reserve(cs, shader->state.size);
-   tu_cs_emit_array(cs, shader->state_map, shader->state.size);
-
-   if (api_shader) {
-      tu_emit_cs_consts<CHIP>(cmd, cs, shader, descriptors);
-      tu6_emit_dynamic_offset(cs, v, shader, cmd->state.program);
-   }
-
-   /* The driver params of an indirect dispatch may need events, and the
-    * dispatch then runs with the constants of the other register context.
-    * The params are loaded after them so that no event comes between the
-    * load and the dispatch.
-    */
-   tu_emit_compute_driver_params<CHIP>(cmd, cs, v, info);
-
-   assert(DIV_ROUND_UP(param_dwords, 4) <= TU_MESH_COMPUTE_CONST_VEC4);
-   const unsigned units = TU_MESH_COMPUTE_CONST_VEC4;
-   tu_cs_emit_pkt7(cs, CP_LOAD_STATE6_FRAG, 3 + 4 * units);
-   tu_cs_emit(cs, CP_LOAD_STATE6_0_DST_OFF(0) |
-                  CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
-                  CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
-                  CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER) |
-                  CP_LOAD_STATE6_0_NUM_UNIT(units));
-   tu_cs_emit(cs, 0);
-   tu_cs_emit(cs, 0);
-   for (unsigned i = 0; i < 4 * units; i++)
-      tu_cs_emit(cs, i < param_dwords ? params[i] : 0);
-
-   if (descriptors->max_sets_bound > 0) {
-      tu_cs_emit_pkt4(cs, __SP_CS_BINDLESS_BASE_DESCRIPTOR<CHIP>(0, {}).reg,
-                      2 * descriptors->max_sets_bound);
-      tu_cs_emit_array(cs, reinterpret_cast<const uint32_t *>(descriptors->set_iova),
-                       2 * descriptors->max_sets_bound);
-      if (CHIP == A6XX) {
-         tu_cs_emit_pkt4(cs, REG_A6XX_HLSQ_CS_BINDLESS_BASE(0),
-                         2 * descriptors->max_sets_bound);
-         tu_cs_emit_array(cs, reinterpret_cast<const uint32_t *>(descriptors->set_iova),
-                          2 * descriptors->max_sets_bound);
-      }
-   }
-   if (descriptors->max_dynamic_offset_size) {
-      int reserved_set_idx = cmd->device->physical_device->reserved_set_idx;
-      assert(reserved_set_idx >= 0);
-      tu_cs_emit_pkt4(cs, __SP_CS_BINDLESS_BASE_DESCRIPTOR<CHIP>(reserved_set_idx, {}).reg, 2);
-      tu_cs_emit_qw(cs, descriptors->set_iova[reserved_set_idx]);
-      if (CHIP == A6XX) {
-         tu_cs_emit_pkt4(cs, REG_A6XX_HLSQ_CS_BINDLESS_BASE(reserved_set_idx * 2), 2);
-         tu_cs_emit_qw(cs, descriptors->set_iova[reserved_set_idx]);
-      }
-   }
-   tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
-      .cs_bindless = CHIP == A6XX ? 0x1f : 0xff));
-
-   const uint16_t *local_size = v->local_size;
-   const uint32_t *num_groups = info->blocks;
-   if (CHIP >= A7XX) {
-      tu_cs_emit_regs(cs, tu_cs_wge_cntl<CHIP>(cmd->device, v,
-                                               info->indirect ? NULL : num_groups));
-   }
-   tu_cs_emit_regs(cs,
-                   SP_CS_NDRANGE_0(CHIP, .kerneldim = 3,
-                                         .localsizex = local_size[0] - 1,
-                                         .localsizey = local_size[1] - 1,
-                                         .localsizez = local_size[2] - 1),
-                   SP_CS_NDRANGE_1(CHIP, .globalsize_x = local_size[0] * num_groups[0]),
-                   SP_CS_NDRANGE_2(CHIP, .globaloff_x = 0),
-                   SP_CS_NDRANGE_3(CHIP, .globalsize_y = local_size[1] * num_groups[1]),
-                   SP_CS_NDRANGE_4(CHIP, .globaloff_y = 0),
-                   SP_CS_NDRANGE_5(CHIP, .globalsize_z = local_size[2] * num_groups[2]),
-                   SP_CS_NDRANGE_6(CHIP, .globaloff_z = 0));
-   if (CHIP >= A7XX) {
-      tu_cs_emit_regs(cs,
-                      SP_CS_NDRANGE_7(CHIP, .localsizex = local_size[0] - 1,
-                                            .localsizey = local_size[1] - 1,
-                                            .localsizez = local_size[2] - 1));
-   }
-
-   if (info->indirect) {
-      tu_cs_emit_pkt7(cs, CP_EXEC_CS_INDIRECT, 4);
-      tu_cs_emit(cs, 0x00000000);
-      tu_cs_emit_qw(cs, info->indirect);
-      tu_cs_emit(cs, A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEX(local_size[0] - 1) |
-                     A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY(local_size[1] - 1) |
-                     A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ(local_size[2] - 1));
-   } else {
-      tu_cs_emit_pkt7(cs, CP_EXEC_CS, 4);
-      tu_cs_emit(cs, 0x00000000);
-      tu_cs_emit(cs, CP_EXEC_CS_1_NGROUPS_X(num_groups[0]));
-      tu_cs_emit(cs, CP_EXEC_CS_2_NGROUPS_Y(num_groups[1]));
-      tu_cs_emit(cs, CP_EXEC_CS_3_NGROUPS_Z(num_groups[2]));
-   }
-
-   tu_mesh_compute_barrier<CHIP>(cmd, cs);
 }
 
 template <chip CHIP>

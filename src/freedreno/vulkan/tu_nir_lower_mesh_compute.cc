@@ -1008,7 +1008,8 @@ tu_mesh_compute_build_setup(const nir_shader_compiler_options *options,
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options,
                                                   "tu_mesh_compute_setup");
-   const unsigned lanes = kind == TU_MESH_COMPUTE_SETUP_ADVANCE ? 1 : SETUP_LANES;
+   const unsigned lanes = kind == TU_MESH_COMPUTE_SETUP_ADVANCE ||
+                          kind == TU_MESH_COMPUTE_SETUP_NOP ? 1 : SETUP_LANES;
    b.shader->info.workgroup_size[0] = lanes;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
@@ -1060,6 +1061,9 @@ tu_mesh_compute_build_setup(const nir_shader_compiler_options *options,
       nir_pop_if(&b, NULL);
       break;
    }
+
+   case TU_MESH_COMPUTE_SETUP_NOP:
+      break;
 
    case TU_MESH_COMPUTE_SETUP_ADVANCE: {
       nir_def *base = nir_iadd(&b, control_dword(&b, control, TU_MESH_COMPUTE_CB_BASE),

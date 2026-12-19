@@ -461,7 +461,7 @@ struct tu_device
    /* Driver-built shaders of the compute mesh path, indexed by
     * enum tu_mesh_compute_setup.
     */
-   struct tu_shader *mesh_compute_setup[4];
+   struct tu_shader *mesh_compute_setup[5];
 
    uint32_t vsc_draw_strm_pitch;
    uint32_t vsc_prim_strm_pitch;
