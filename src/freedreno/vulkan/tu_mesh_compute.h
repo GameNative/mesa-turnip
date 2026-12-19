@@ -106,6 +106,11 @@
 
 #define TU_MESH_COMPUTE_PRIMITIVE_ID_SLOT VARYING_SLOT_TEX0
 
+/* Outputs of a vertex shader: 32 varyings, the position and the point
+ * size.
+ */
+#define TU_MESH_COMPUTE_MAX_VS_OUTPUTS 34
+
 /* Const registers kept free for the parameters, in vec4. */
 #define TU_MESH_COMPUTE_CONST_VEC4 4
 
@@ -200,6 +205,12 @@ tu_mesh_compute_layout_init(const nir_shader *mesh, const nir_shader *task,
 
 uint32_t
 tu_mesh_compute_chunk_size(const struct tu_mesh_compute_layout *layout);
+
+/* Output slots of the generated vertex shader, which may not exceed what a
+ * vertex shader can write (TU_MESH_COMPUTE_MAX_VS_OUTPUTS).
+ */
+unsigned
+tu_mesh_compute_vs_outputs(const struct tu_mesh_compute_layout *layout);
 
 bool
 tu_nir_lower_task_compute(nir_shader *task, unsigned payload_stride);

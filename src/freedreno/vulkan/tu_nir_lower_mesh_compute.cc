@@ -172,6 +172,23 @@ tu_mesh_compute_layout_init(const nir_shader *mesh, const nir_shader *task,
    l->payload_stride = align(MAX2(payload_size, 4), 16);
 }
 
+unsigned
+tu_mesh_compute_vs_outputs(const struct tu_mesh_compute_layout *l)
+{
+   BITSET_DECLARE(slots, VARYING_SLOT_MAX) = {};
+   BITSET_SET(slots, VARYING_SLOT_POS);
+   for (unsigned s = 0; s < VARYING_SLOT_MAX; s++) {
+      if (l->vtx_off[s] != UNUSED_OFFSET && l->vtx_comps[s])
+         BITSET_SET(slots, s);
+      if (l->prim_off[s] != UNUSED_OFFSET && l->prim_comps[s] &&
+          s != VARYING_SLOT_CULL_PRIMITIVE) {
+         BITSET_SET(slots, s == VARYING_SLOT_PRIMITIVE_ID
+                              ? TU_MESH_COMPUTE_PRIMITIVE_ID_SLOT : s);
+      }
+   }
+   return BITSET_COUNT(slots);
+}
+
 uint32_t
 tu_mesh_compute_chunk_size(const struct tu_mesh_compute_layout *l)
 {

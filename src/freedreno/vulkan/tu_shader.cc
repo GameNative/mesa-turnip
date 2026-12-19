@@ -4208,6 +4208,18 @@ tu_compile_shaders(struct tu_device *device,
 
       tu_mesh_compute_layout_init(mesh, task, l);
 
+      /* The generated vertex shader writes every mesh output to its own
+       * slot, without packing.
+       */
+      if (tu_mesh_compute_vs_outputs(l) > TU_MESH_COMPUTE_MAX_VS_OUTPUTS) {
+         result = vk_errorf(device, VK_ERROR_UNKNOWN,
+                            "mesh shader writes %u output slots, more than "
+                            "the %u the compute mesh path supports",
+                            tu_mesh_compute_vs_outputs(l),
+                            TU_MESH_COMPUTE_MAX_VS_OUTPUTS);
+         goto fail;
+      }
+
       if (task) {
          const nir_lower_task_shader_options task_options = {
             .payload_to_shared_for_atomics = true,
