@@ -120,7 +120,8 @@ tu_CreateSampler(VkDevice _device,
        !pCreateInfo->compareEnable && !pCreateInfo->unnormalizedCoordinates &&
        pCreateInfo->maxLod > pCreateInfo->minLod)
       lod_bias = MIN2(lod_bias + extra_bias, 4095.0f / 256.0f);
-   bool miplinear = (pCreateInfo->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR);
+   bool miplinear = (pCreateInfo->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) &&
+                    (aniso || !device->instance->drirc.misc.sampler_nearest_mip);
    float min_lod = CLAMP(pCreateInfo->minLod, 0.0f, 4095.0f / 256.0f);
    float max_lod = CLAMP(pCreateInfo->maxLod, 0.0f, 4095.0f / 256.0f);
 
