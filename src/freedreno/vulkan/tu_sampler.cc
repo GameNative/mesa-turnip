@@ -104,8 +104,22 @@ tu_CreateSampler(VkDevice _device,
       }
    }
 
+   uint32_t max_aniso = static_cast<uint32_t>(pCreateInfo->maxAnisotropy);
+   uint32_t aniso_cap = device->instance->drirc.misc.sampler_max_anisotropy;
+   if (aniso_cap)
+      max_aniso = MIN2(max_aniso, aniso_cap);
    unsigned aniso = pCreateInfo->anisotropyEnable ?
-      util_last_bit(MIN2(static_cast<uint32_t>(pCreateInfo->maxAnisotropy) >> 1, 8)) : 0;
+      util_last_bit(MIN2(max_aniso >> 1, 8)) : 0;
+
+   /* Only bias samplers that filter across a mip chain; nearest, compare
+    * and unnormalized samplers are usually data lookups.
+    */
+   float lod_bias = pCreateInfo->mipLodBias;
+   float extra_bias = device->instance->drirc.misc.sampler_lod_bias;
+   if (extra_bias > 0.0f && pCreateInfo->minFilter == VK_FILTER_LINEAR &&
+       !pCreateInfo->compareEnable && !pCreateInfo->unnormalizedCoordinates &&
+       pCreateInfo->maxLod > pCreateInfo->minLod)
+      lod_bias = MIN2(lod_bias + extra_bias, 4095.0f / 256.0f);
    bool miplinear = (pCreateInfo->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR);
    float min_lod = CLAMP(pCreateInfo->minLod, 0.0f, 4095.0f / 256.0f);
    float max_lod = CLAMP(pCreateInfo->maxLod, 0.0f, 4095.0f / 256.0f);
@@ -121,7 +135,7 @@ tu_CreateSampler(VkDevice _device,
          A8XX_TEX_SAMP_0_WRAP_S(tu6_tex_wrap(pCreateInfo->addressModeU)) |
          A8XX_TEX_SAMP_0_WRAP_T(tu6_tex_wrap(pCreateInfo->addressModeV)) |
          A8XX_TEX_SAMP_0_WRAP_R(tu6_tex_wrap(pCreateInfo->addressModeW)) |
-         A8XX_TEX_SAMP_0_LOD_BIAS(pCreateInfo->mipLodBias) |
+         A8XX_TEX_SAMP_0_LOD_BIAS(lod_bias) |
          A8XX_TEX_SAMP_0_ANISO(static_cast<enum a6xx_tex_aniso>(aniso));
 
       sampler->descriptor[1] =
@@ -155,7 +169,7 @@ tu_CreateSampler(VkDevice _device,
          A6XX_TEX_SAMP_0_WRAP_S(tu6_tex_wrap(pCreateInfo->addressModeU)) |
          A6XX_TEX_SAMP_0_WRAP_T(tu6_tex_wrap(pCreateInfo->addressModeV)) |
          A6XX_TEX_SAMP_0_WRAP_R(tu6_tex_wrap(pCreateInfo->addressModeW)) |
-         A6XX_TEX_SAMP_0_LOD_BIAS(pCreateInfo->mipLodBias);
+         A6XX_TEX_SAMP_0_LOD_BIAS(lod_bias);
       sampler->descriptor[1] =
          COND(pCreateInfo->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT,
             A6XX_TEX_SAMP_1_CUBEMAPSEAMLESSFILTOFF) |
