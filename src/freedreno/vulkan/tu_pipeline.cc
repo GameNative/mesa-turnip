@@ -420,7 +420,7 @@ tu6_emit_xs_config(struct tu_crb &crb, struct tu_shader_stages stages)
 }
 TU_GENX(tu6_emit_xs_config);
 
-static void
+void
 tu6_emit_dynamic_offset(struct tu_cs *cs,
                         const struct ir3_shader_variant *xs,
                         const struct tu_shader *shader,
@@ -3327,22 +3327,6 @@ tu_emit_program_state(struct tu_cs *sub_cs,
    for (unsigned i = 0; i < MAX_SETS; i++) {
       prog->dynamic_descriptor_offsets[i] = dynamic_descriptor_offset;
       dynamic_descriptor_offset += dynamic_descriptor_sizes[i];
-   }
-
-   /* Dynamic offsets of the compute mesh shaders, emitted before each of
-    * their dispatches.
-    */
-   if (compute_mesh) {
-      for (unsigned i = 0; i < 2; i++) {
-         const struct tu_shader *shader =
-            shaders[i ? MESA_SHADER_MESH : MESA_SHADER_TASK];
-         if (!shader)
-            continue;
-         tu_cs_begin_sub_stream(sub_cs, 64, &prog_cs);
-         tu6_emit_dynamic_offset(&prog_cs, shader->variant, shader, prog);
-         prog->mesh_compute_dynamic_offsets[i] =
-            tu_cs_end_draw_state(sub_cs, &prog_cs);
-      }
    }
 
    /* Emit HLSQ_xS_CNTL/HLSQ_SP_xS_CONFIG *first*, before emitting anything

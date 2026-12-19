@@ -129,6 +129,8 @@ struct tu_shader
    struct tu_bo *pvtmem_bo;
 
    struct tu_draw_state state;
+   /* CPU view of state, for copying it into a command stream. */
+   const uint32_t *state_map;
    struct tu_draw_state safe_const_state;
    struct tu_draw_state binning_state;
    struct tu_draw_state safe_const_binning_state;

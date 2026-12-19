@@ -449,6 +449,9 @@ struct tu_device
    /* Similar to tess_bo but for mesh shaders. */
    struct tu_bo *mesh_bo;
 
+   /* Whether a compute mesh draw dropped work. */
+   uint32_t mesh_compute_overflow_reported;
+
    struct ir3_shader_variant *global_shader_variants[GLOBAL_SH_COUNT];
    struct ir3_shader *global_shaders[GLOBAL_SH_COUNT];
    uint64_t global_shader_va[GLOBAL_SH_COUNT];

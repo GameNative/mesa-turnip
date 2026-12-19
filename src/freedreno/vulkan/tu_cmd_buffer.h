@@ -550,6 +550,11 @@ struct tu_cmd_state
    struct tu_draw_state desc_sets;
    struct tu_draw_state load_state;
    struct tu_draw_state compute_load_state;
+
+   /* A compute mesh draw replaced the compute shader state, which is emitted
+    * again by the next dispatch.
+    */
+   bool compute_state_stale;
    struct tu_draw_state prim_order_gmem;
 
    struct tu_draw_state vs_params;
@@ -741,6 +746,11 @@ struct tu_cmd_buffer
    struct util_dynarray vis_stream_cs_bos;
 
    struct util_dynarray cb_control_points;
+
+   /* Memory of the compute mesh path (struct tu_bo *); the last one is in
+    * use.
+    */
+   struct util_dynarray mesh_compute_arenas;
 
    VkCommandBufferUsageFlags usage_flags;
 

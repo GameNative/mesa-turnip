@@ -3402,6 +3402,7 @@ tu_upload_shader(struct tu_device *dev,
    TU_CALLX(dev, tu6_emit_variant)(
       &sub_cs, shader->variant->type, shader->variant, &pvtmem_config,
       hw_view_mask, iova);
+   shader->state_map = sub_cs.start;
    shader->state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
 
    if (safe_const) {

@@ -1663,7 +1663,9 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
    }
 
    /* Native mesh draws write their varyings to GMEM below
-    * TU8_MESH_GMEM_END, where the tiles are.
+    * TU8_MESH_GMEM_END, where the tiles are. Compute mesh draws run compute
+    * passes between their draws, which are recorded once and would have to
+    * be replayed for every tile and the binning pass.
     */
    if (cmd->state.rp.has_mesh) {
       cmd->state.rp.force_render_mode_reason = "Uses mesh shaders";
@@ -4645,6 +4647,9 @@ tu_create_cmd_buffer(struct vk_command_pool *pool,
 }
 
 static void
+tu_mesh_compute_free_arenas(struct tu_cmd_buffer *cmd);
+
+static void
 tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
 {
    struct tu_cmd_buffer *cmd_buffer =
@@ -4714,6 +4719,9 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
 
    util_dynarray_fini(&cmd_buffer->vis_stream_bos);
    util_dynarray_fini(&cmd_buffer->vis_stream_cs_bos);
+
+   tu_mesh_compute_free_arenas(cmd_buffer);
+   util_dynarray_fini(&cmd_buffer->mesh_compute_arenas);
 
    vk_command_buffer_finish(&cmd_buffer->vk);
    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer);
@@ -4813,6 +4821,8 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
 
    util_dynarray_clear(&cmd_buffer->vis_stream_bos);
    util_dynarray_clear(&cmd_buffer->vis_stream_cs_bos);
+
+   tu_mesh_compute_free_arenas(cmd_buffer);
 }
 
 const struct vk_command_buffer_ops tu_cmd_buffer_ops = {
@@ -8363,10 +8373,11 @@ tu7_emit_shared_preamble_consts(
                     shared_consts->dwords);
 }
 
+/* cs_shader is the compute shader, or NULL for the graphics stages. */
 static uint32_t
 tu6_const_size(struct tu_cmd_buffer *cmd,
                const struct tu_push_constant_range *shared_consts,
-               bool compute)
+               const struct tu_shader *cs_shader)
 {
    uint32_t dwords = 0;
 
@@ -8379,9 +8390,9 @@ tu6_const_size(struct tu_cmd_buffer *cmd,
    bool ldgk = cmd->device->physical_device->info->props.load_inline_uniforms_via_preamble_ldgk;
    bool load_shader_consts_via_preamble =
       cmd->device->physical_device->info->props.load_shader_consts_via_preamble;
-   if (compute) {
+   if (cs_shader) {
       dwords +=
-         tu6_user_consts_size(&cmd->state.shaders[MESA_SHADER_COMPUTE]->const_state,
+         tu6_user_consts_size(&cs_shader->const_state,
                               ldgk,
                               load_shader_consts_via_preamble,
                               MESA_SHADER_COMPUTE);
@@ -8494,16 +8505,54 @@ tu_emit_bindless_base_addresses(struct tu_cs *cs,
    }
 }
 
+/* Size of tu_emit_cs_consts() in dwords. */
+static uint32_t
+tu_cs_consts_size(struct tu_cmd_buffer *cmd, const struct tu_shader *shader)
+{
+   return tu6_const_size(cmd, &shader->const_state.push_consts, shader);
+}
+
+/* User consts of a compute shader, which reads the descriptors in
+ * descriptors.
+ */
+template <chip CHIP>
+static void
+tu_emit_cs_consts(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                  const struct tu_shader *shader,
+                  struct tu_descriptor_state *descriptors)
+{
+   const struct tu_push_constant_range *shared_consts =
+      &shader->const_state.push_consts;
+
+   if (shared_consts->type == IR3_PUSH_CONSTS_SHARED) {
+      tu6_emit_shared_consts(cs, shared_consts, cmd->push_constants, true);
+   } else if (shared_consts->type == IR3_PUSH_CONSTS_SHARED_PREAMBLE) {
+      tu7_emit_shared_preamble_consts<CHIP>(cs, shared_consts, cmd->push_constants);
+   }
+
+   tu6_emit_per_stage_push_consts(cs, &shader->const_state,
+                                  shader->variant->const_state,
+                                  MESA_SHADER_COMPUTE, cmd->push_constants);
+   tu_emit_inline_ubo(cs, &shader->const_state, shader->variant->const_state,
+                      shader->variant->constlen, MESA_SHADER_COMPUTE,
+                      descriptors);
+   tu_emit_bindless_base_addresses(cs, &shader->const_state,
+                                   shader->variant->const_state,
+                                   MESA_SHADER_COMPUTE, descriptors);
+}
+
 template <chip CHIP>
 static struct tu_draw_state
 tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
 {
    uint32_t dwords = 0;
+   const struct tu_shader *cs_shader =
+      compute ? cmd->state.shaders[MESA_SHADER_COMPUTE] : NULL;
    const struct tu_push_constant_range *shared_consts =
-      compute ? &cmd->state.shaders[MESA_SHADER_COMPUTE]->const_state.push_consts :
+      compute ? &cs_shader->const_state.push_consts :
       &cmd->state.program->shared_consts;
 
-   dwords = tu6_const_size(cmd, shared_consts, compute);
+   dwords = tu6_const_size(cmd, shared_consts, cs_shader);
 
    if (dwords == 0)
       return (struct tu_draw_state) {};
@@ -8511,29 +8560,20 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
    struct tu_cs cs;
    tu_cs_begin_sub_stream(&cmd->sub_cs, dwords, &cs);
 
+   if (compute) {
+      tu_emit_cs_consts<CHIP>(
+         cmd, &cs, cs_shader,
+         tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_COMPUTE));
+      return tu_cs_end_draw_state(&cmd->sub_cs, &cs);
+   }
+
    if (shared_consts->type == IR3_PUSH_CONSTS_SHARED) {
-      tu6_emit_shared_consts(&cs, shared_consts, cmd->push_constants, compute);
+      tu6_emit_shared_consts(&cs, shared_consts, cmd->push_constants, false);
    } else if (shared_consts->type == IR3_PUSH_CONSTS_SHARED_PREAMBLE) {
       tu7_emit_shared_preamble_consts<CHIP>(&cs, shared_consts, cmd->push_constants);
    }
 
-   if (compute) {
-      tu6_emit_per_stage_push_consts(
-         &cs, &cmd->state.shaders[MESA_SHADER_COMPUTE]->const_state,
-         cmd->state.shaders[MESA_SHADER_COMPUTE]->variant->const_state,
-         MESA_SHADER_COMPUTE, cmd->push_constants);
-      tu_emit_inline_ubo(
-         &cs, &cmd->state.shaders[MESA_SHADER_COMPUTE]->const_state,
-         cmd->state.shaders[MESA_SHADER_COMPUTE]->variant->const_state,
-         cmd->state.shaders[MESA_SHADER_COMPUTE]->variant->constlen,
-         MESA_SHADER_COMPUTE,
-         tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_COMPUTE));
-      tu_emit_bindless_base_addresses(
-         &cs, &cmd->state.shaders[MESA_SHADER_COMPUTE]->const_state,
-         cmd->state.shaders[MESA_SHADER_COMPUTE]->variant->const_state,
-         MESA_SHADER_COMPUTE,
-         tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_COMPUTE));
-   } else {
+   {
       struct tu_descriptor_state *descriptors =
          tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
       for (uint32_t type = MESA_SHADER_VERTEX; type <= MESA_SHADER_MESH; type++) {
@@ -10984,11 +11024,10 @@ template <chip CHIP>
 static void
 tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
                               struct tu_cs *cs,
+                              const struct ir3_shader_variant *variant,
                               const struct tu_dispatch_info *info)
 {
    mesa_shader_stage type = MESA_SHADER_COMPUTE;
-   const struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
-   const struct ir3_shader_variant *variant = shader->variant;
    const struct ir3_const_state *const_state = variant->const_state;
    unsigned subgroup_size = variant->info.subgroup_size;
    unsigned subgroup_shift = util_logbase2(subgroup_size);
@@ -11194,11 +11233,13 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
       cmd->device->physical_device->info->props.instr_cache_size;
 
    /* We don't use draw states for dispatches, so the bound pipeline
-    * could be overwritten by reg stomping in a renderpass or blit.
+    * could be overwritten by reg stomping in a renderpass or blit, or by a
+    * compute mesh draw.
     */
-   if (cmd->device->dbg_renderpass_stomp_cs) {
+   if (cmd->device->dbg_renderpass_stomp_cs || cmd->state.compute_state_stale) {
       tu_cs_emit_state_ib(&cmd->cs, shader->state);
       cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+      cmd->state.compute_state_stale = false;
    }
 
    /* There appears to be a HW bug where in some rare circumstances it appears
@@ -11231,7 +11272,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
    /* note: no reason to have this in a separate IB */
    tu_cs_emit_state_ib(cs, tu_emit_consts<CHIP>(cmd, true));
 
-   tu_emit_compute_driver_params<CHIP>(cmd, cs, info);
+   tu_emit_compute_driver_params<CHIP>(cmd, cs, shader->variant, info);
 
    if (cmd->state.dirty & TU_CMD_DIRTY_COMPUTE_DESC_SETS) {
       tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -11521,6 +11562,631 @@ tu_dispatch_unaligned_indirect(VkCommandBuffer commandBuffer,
    TU_CALLX(cmd_buffer->device, tu_dispatch)(cmd_buffer, &info);
 }
 
+/* Compute mesh path (TU_MESH_SHADER_COMPUTE), see tu_mesh_compute.h. */
+
+struct tu_mesh_compute_draw {
+   const struct tu_shader *task;
+   const struct tu_shader *mesh;
+   const struct tu_shader *setup;
+   const struct tu_mesh_compute_layout *l;
+   uint64_t overflow;
+   uint64_t control;
+   uint64_t records;
+   uint64_t payload;
+   uint64_t outputs;
+   uint64_t zero;
+   /* Launch records the task pass may write, without the spare one. */
+   uint32_t capacity;
+   /* Mesh workgroups per chunk. */
+   uint32_t chunk;
+   uint32_t verts_per_wg;
+   uint32_t initiator;
+   struct tu_draw_state vs_params;
+};
+
+/* Upper bound of the dwords of one pass, with its barrier. */
+static uint32_t
+tu_mesh_compute_pass_dwords(struct tu_cmd_buffer *cmd,
+                            const struct tu_shader *shader)
+{
+   return shader->state.size + tu_cs_consts_size(cmd, shader) + 320;
+}
+
+static void
+tu_mesh_compute_report_overflow(struct tu_device *dev)
+{
+   if (!p_atomic_xchg(&dev->mesh_compute_overflow_reported, 1)) {
+      mesa_logw("turnip: a compute mesh draw had more task or mesh "
+                "workgroups than fit in its memory; the rest were not drawn");
+   }
+}
+
+/* Called when the command buffer is reset or destroyed. */
+static void
+tu_mesh_compute_free_arenas(struct tu_cmd_buffer *cmd)
+{
+   util_dynarray_foreach (&cmd->mesh_compute_arenas, struct tu_bo *, bo) {
+      if ((*bo)->map && *(volatile uint32_t *) (*bo)->map)
+         tu_mesh_compute_report_overflow(cmd->device);
+      tu_bo_finish(cmd->device, *bo);
+   }
+   util_dynarray_clear(&cmd->mesh_compute_arenas);
+}
+
+/* Sets up the memory of a draw with the given task record capacity and
+ * mesh workgroups per chunk.
+ */
+static bool
+tu_mesh_compute_arena(struct tu_cmd_buffer *cmd,
+                      struct tu_mesh_compute_draw *d,
+                      uint32_t capacity, uint32_t chunk)
+{
+   const struct tu_mesh_compute_layout *l = d->l;
+
+   uint64_t control = 64;
+   uint64_t records = align64(control + TU_MESH_COMPUTE_CB_DWORDS * 4, 64);
+   uint64_t payload = align64(records + (uint64_t) (capacity + 1) * 16, 64);
+   uint64_t outputs = align64(payload +
+                              (uint64_t) (capacity + 1) * l->payload_stride,
+                              256);
+   uint64_t size = align64(outputs + (uint64_t) chunk * l->workgroup_size,
+                           4096);
+
+   struct tu_bo *bo = NULL;
+   if (util_dynarray_num_elements(&cmd->mesh_compute_arenas, struct tu_bo *))
+      bo = *util_dynarray_top_ptr(&cmd->mesh_compute_arenas, struct tu_bo *);
+
+   if (!bo || bo->size < size) {
+      if (bo)
+         size = MAX2(size, MIN2(bo->size * 2, 64ull << 20));
+
+      VkResult result =
+         tu_bo_init_new(cmd->device, NULL, &bo, size,
+                        (enum tu_bo_alloc_flags) (TU_BO_ALLOC_ALLOW_DUMP |
+                                                  TU_BO_ALLOC_INTERNAL_RESOURCE),
+                        "mesh_compute_arena");
+      if (result == VK_SUCCESS) {
+         result = tu_bo_map(cmd->device, bo, NULL);
+         if (result != VK_SUCCESS)
+            tu_bo_finish(cmd->device, bo);
+      }
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return false;
+      }
+      memset(bo->map, 0, control);
+      util_dynarray_append(&cmd->mesh_compute_arenas, bo);
+   }
+
+   d->overflow = bo->iova;
+   d->control = bo->iova + control;
+   d->records = bo->iova + records;
+   d->payload = bo->iova + payload;
+   d->outputs = bo->iova + outputs;
+   d->capacity = capacity;
+   d->chunk = chunk;
+   return true;
+}
+
+/* Prepares the graphics state of the draw passes. */
+template <chip CHIP>
+static bool
+tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                           struct tu_mesh_compute_draw *d,
+                           uint32_t capacity, uint32_t chunk)
+{
+   d->mesh = cmd->state.shaders[MESA_SHADER_MESH];
+   d->l = &d->mesh->mesh_compute;
+   d->task = d->l->has_task ? cmd->state.shaders[MESA_SHADER_TASK] : NULL;
+   d->setup = cmd->device->mesh_compute_setup[d->l->has_task];
+   d->verts_per_wg = d->l->max_primitives * d->l->verts_per_prim;
+
+   cmd->state.rp.has_mesh = true;
+
+   if (!tu_mesh_compute_arena(cmd, d, capacity, chunk))
+      return false;
+
+   struct tu_cs_memory zero;
+   VkResult result = tu_cs_alloc(&cmd->sub_cs, 1, 1, &zero);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return false;
+   }
+   *zero.map = 0;
+   d->zero = zero.iova;
+
+   /* The vertex stage draws lists of the mesh output primitive type. */
+   uint8_t topology = cmd->vk.dynamic_graphics_state.ia.primitive_topology;
+   cmd->vk.dynamic_graphics_state.ia.primitive_topology =
+      d->l->verts_per_prim == 1 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST :
+      d->l->verts_per_prim == 2 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST :
+                                  VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
+              MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+
+   tu6_draw_common<CHIP>(cmd, cs, false, 0);
+   d->initiator = tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX);
+
+   cmd->vk.dynamic_graphics_state.ia.primitive_topology = topology;
+   BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
+              MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+
+   /* The generated vertex shader fetches no vertices. */
+   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
+   tu_cs_emit(cs, CP_SET_DRAW_STATE__0_COUNT(0) |
+                  CP_SET_DRAW_STATE__0_DISABLE |
+                  CP_SET_DRAW_STATE__0_BINNING |
+                  CP_SET_DRAW_STATE__0_GMEM |
+                  CP_SET_DRAW_STATE__0_SYSMEM |
+                  CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_DYNAMIC +
+                                                TU_DYNAMIC_STATE_VERTEX_INPUT));
+   tu_cs_emit_qw(cs, 0);
+
+   /* The arena address in c0 of the vertex stage. */
+   const struct ir3_shader_variant *vs =
+      cmd->state.shaders[MESA_SHADER_VERTEX]->variant;
+   const unsigned upload_unit = cmd->device->compiler->const_upload_unit;
+   const unsigned units = MAX2(MIN2(upload_unit, vs->constlen), 1);
+   const bool invalidate =
+      cmd->device->physical_device->info->props.load_shader_consts_via_preamble;
+   struct tu_cs vs_cs;
+   d->vs_params = tu_cs_draw_state(&cmd->sub_cs, &vs_cs,
+                                   (invalidate ? 2 : 0) + 3 + 4 * units);
+   if (invalidate)
+      tu_cs_emit_regs(&vs_cs, SP_UPDATE_CNTL(CHIP, .vs_state = true));
+   tu_cs_emit_pkt7(&vs_cs, CP_LOAD_STATE6_GEOM, 3 + 4 * units);
+   tu_cs_emit(&vs_cs, CP_LOAD_STATE6_0_DST_OFF(0) |
+                      CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+                      CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
+                      CP_LOAD_STATE6_0_STATE_BLOCK(SB6_VS_SHADER) |
+                      CP_LOAD_STATE6_0_NUM_UNIT(units));
+   tu_cs_emit(&vs_cs, 0);
+   tu_cs_emit(&vs_cs, 0);
+   tu_cs_emit_qw(&vs_cs, d->outputs);
+   for (unsigned i = 2; i < 4 * units; i++)
+      tu_cs_emit(&vs_cs, 0);
+   assert(vs_cs.cur == vs_cs.end);
+
+   return true;
+}
+
+template <chip CHIP>
+static void
+tu_mesh_compute_draw_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + TU_DYNAMIC_STATE_VERTEX_INPUT,
+                         cmd->state.dynamic_state[TU_DYNAMIC_STATE_VERTEX_INPUT]);
+
+   /* The next draw uploads its own vertex stage params. */
+   cmd->state.vs_params = (struct tu_draw_state) {};
+   cmd->state.last_vs_params.empty = false;
+   cmd->state.dirty |= TU_CMD_DIRTY_VS_PARAMS;
+
+   cmd->state.compute_state_stale = true;
+   cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+
+   trace_end_draw(&cmd->rp_trace, cs);
+}
+
+/* Waits for everything before it and makes its memory writes visible to
+ * the shaders and the CP.
+ */
+template <chip CHIP>
+static void
+tu_mesh_compute_barrier(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   tu_cs_emit_wfi(cs);
+   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_CLEAN);
+   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+   tu_cs_emit_wfi(cs);
+   tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+}
+
+/* One compute pass reading the graphics descriptors. params go to the first
+ * const registers.
+ */
+template <chip CHIP>
+static void
+tu_mesh_compute_dispatch(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                         const struct tu_shader *shader, bool api_shader,
+                         const uint32_t *params, unsigned param_dwords,
+                         const struct tu_dispatch_info *info)
+{
+   const struct ir3_shader_variant *v = shader->variant;
+   struct tu_descriptor_state *descriptors =
+      tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+
+   tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
+
+   /* The program state is copied: the draw CS may not call other IBs. */
+   tu_cs_emit_array(cs, shader->state_map, shader->state.size);
+
+   if (api_shader) {
+      tu_emit_cs_consts<CHIP>(cmd, cs, shader, descriptors);
+      tu6_emit_dynamic_offset(cs, v, shader, cmd->state.program);
+   }
+
+   unsigned units = MIN2(DIV_ROUND_UP(param_dwords, 4), v->constlen);
+   if (units) {
+      tu_cs_emit_pkt7(cs, CP_LOAD_STATE6_FRAG, 3 + 4 * units);
+      tu_cs_emit(cs, CP_LOAD_STATE6_0_DST_OFF(0) |
+                     CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+                     CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
+                     CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER) |
+                     CP_LOAD_STATE6_0_NUM_UNIT(units));
+      tu_cs_emit(cs, 0);
+      tu_cs_emit(cs, 0);
+      for (unsigned i = 0; i < 4 * units; i++)
+         tu_cs_emit(cs, i < param_dwords ? params[i] : 0);
+   }
+
+   tu_emit_compute_driver_params<CHIP>(cmd, cs, v, info);
+
+   if (descriptors->max_sets_bound > 0) {
+      tu_cs_emit_pkt4(cs, __SP_CS_BINDLESS_BASE_DESCRIPTOR<CHIP>(0, {}).reg,
+                      2 * descriptors->max_sets_bound);
+      tu_cs_emit_array(cs, reinterpret_cast<const uint32_t *>(descriptors->set_iova),
+                       2 * descriptors->max_sets_bound);
+      if (CHIP == A6XX) {
+         tu_cs_emit_pkt4(cs, REG_A6XX_HLSQ_CS_BINDLESS_BASE(0),
+                         2 * descriptors->max_sets_bound);
+         tu_cs_emit_array(cs, reinterpret_cast<const uint32_t *>(descriptors->set_iova),
+                          2 * descriptors->max_sets_bound);
+      }
+   }
+   if (descriptors->max_dynamic_offset_size) {
+      int reserved_set_idx = cmd->device->physical_device->reserved_set_idx;
+      assert(reserved_set_idx >= 0);
+      tu_cs_emit_pkt4(cs, __SP_CS_BINDLESS_BASE_DESCRIPTOR<CHIP>(reserved_set_idx, {}).reg, 2);
+      tu_cs_emit_qw(cs, descriptors->set_iova[reserved_set_idx]);
+      if (CHIP == A6XX) {
+         tu_cs_emit_pkt4(cs, REG_A6XX_HLSQ_CS_BINDLESS_BASE(reserved_set_idx * 2), 2);
+         tu_cs_emit_qw(cs, descriptors->set_iova[reserved_set_idx]);
+      }
+   }
+   tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+      .cs_bindless = CHIP == A6XX ? 0x1f : 0xff));
+
+   const uint16_t *local_size = v->local_size;
+   const uint32_t *num_groups = info->blocks;
+   if (CHIP >= A7XX) {
+      tu_cs_emit_regs(cs, tu_cs_wge_cntl<CHIP>(cmd->device, v,
+                                               info->indirect ? NULL : num_groups));
+   }
+   tu_cs_emit_regs(cs,
+                   SP_CS_NDRANGE_0(CHIP, .kerneldim = 3,
+                                         .localsizex = local_size[0] - 1,
+                                         .localsizey = local_size[1] - 1,
+                                         .localsizez = local_size[2] - 1),
+                   SP_CS_NDRANGE_1(CHIP, .globalsize_x = local_size[0] * num_groups[0]),
+                   SP_CS_NDRANGE_2(CHIP, .globaloff_x = 0),
+                   SP_CS_NDRANGE_3(CHIP, .globalsize_y = local_size[1] * num_groups[1]),
+                   SP_CS_NDRANGE_4(CHIP, .globaloff_y = 0),
+                   SP_CS_NDRANGE_5(CHIP, .globalsize_z = local_size[2] * num_groups[2]),
+                   SP_CS_NDRANGE_6(CHIP, .globaloff_z = 0));
+   if (CHIP >= A7XX) {
+      tu_cs_emit_regs(cs,
+                      SP_CS_NDRANGE_7(CHIP, .localsizex = local_size[0] - 1,
+                                            .localsizey = local_size[1] - 1,
+                                            .localsizez = local_size[2] - 1));
+   }
+
+   if (info->indirect) {
+      tu_cs_emit_pkt7(cs, CP_EXEC_CS_INDIRECT, 4);
+      tu_cs_emit(cs, 0x00000000);
+      tu_cs_emit_qw(cs, info->indirect);
+      tu_cs_emit(cs, A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEX(local_size[0] - 1) |
+                     A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY(local_size[1] - 1) |
+                     A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ(local_size[2] - 1));
+   } else {
+      tu_cs_emit_pkt7(cs, CP_EXEC_CS, 4);
+      tu_cs_emit(cs, 0x00000000);
+      tu_cs_emit(cs, CP_EXEC_CS_1_NGROUPS_X(num_groups[0]));
+      tu_cs_emit(cs, CP_EXEC_CS_2_NGROUPS_Y(num_groups[1]));
+      tu_cs_emit(cs, CP_EXEC_CS_3_NGROUPS_Z(num_groups[2]));
+   }
+
+   tu_mesh_compute_barrier<CHIP>(cmd, cs);
+}
+
+template <chip CHIP>
+static void
+tu_mesh_compute_task_pass(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                          const struct tu_mesh_compute_draw *d,
+                          uint32_t draw_id,
+                          const struct tu_dispatch_info *info)
+{
+   uint32_t params[12] = {};
+   params[TU_MESH_COMPUTE_TASK_RECORDS] = d->records;
+   params[TU_MESH_COMPUTE_TASK_RECORDS + 1] = d->records >> 32;
+   params[TU_MESH_COMPUTE_TASK_PAYLOAD] = d->payload;
+   params[TU_MESH_COMPUTE_TASK_PAYLOAD + 1] = d->payload >> 32;
+   params[TU_MESH_COMPUTE_TASK_DRAW_ID] = draw_id;
+   params[TU_MESH_COMPUTE_TASK_CAPACITY] = d->capacity;
+   tu_mesh_compute_dispatch<CHIP>(cmd, cs, d->task, true, params, ARRAY_SIZE(params),
+                                  info);
+}
+
+/* grid is the address of the grid, count the address of the draw count or
+ * 0.
+ */
+template <chip CHIP>
+static void
+tu_mesh_compute_setup_pass(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                           const struct tu_mesh_compute_draw *d,
+                           uint64_t grid, uint32_t draw_index, uint64_t count)
+{
+   uint32_t params[16] = {};
+   params[TU_MESH_COMPUTE_SETUP_CONTROL] = d->control;
+   params[TU_MESH_COMPUTE_SETUP_CONTROL + 1] = d->control >> 32;
+   params[TU_MESH_COMPUTE_SETUP_RECORDS] = d->records;
+   params[TU_MESH_COMPUTE_SETUP_RECORDS + 1] = d->records >> 32;
+   params[TU_MESH_COMPUTE_SETUP_GRID] = grid;
+   params[TU_MESH_COMPUTE_SETUP_GRID + 1] = grid >> 32;
+   params[TU_MESH_COMPUTE_SETUP_CHUNK] = d->chunk;
+   params[TU_MESH_COMPUTE_SETUP_VERTS_PER_WG] = d->verts_per_wg;
+   params[TU_MESH_COMPUTE_SETUP_CAPACITY] = d->capacity;
+   params[TU_MESH_COMPUTE_SETUP_DRAW_INDEX] = draw_index;
+   params[TU_MESH_COMPUTE_SETUP_COUNT] = count;
+   params[TU_MESH_COMPUTE_SETUP_COUNT + 1] = count >> 32;
+   params[TU_MESH_COMPUTE_SETUP_OVERFLOW] = d->overflow;
+   params[TU_MESH_COMPUTE_SETUP_OVERFLOW + 1] = d->overflow >> 32;
+
+   struct tu_dispatch_info info = {};
+   info.blocks[0] = info.blocks[1] = info.blocks[2] = 1;
+   tu_mesh_compute_dispatch<CHIP>(cmd, cs, d->setup, false, params, ARRAY_SIZE(params),
+                                  &info);
+}
+
+/* Mesh pass of the chunk starting at workgroup base, then its draw. The
+ * workgroup count is count, or with count 0 the chunk's dispatch arguments
+ * in the control block.
+ */
+template <chip CHIP>
+static void
+tu_mesh_compute_chunk(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                      const struct tu_mesh_compute_draw *d,
+                      uint32_t draw_id, uint32_t k, uint32_t base,
+                      uint32_t count, uint64_t draw_args)
+{
+   uint32_t params[12] = {};
+   params[TU_MESH_COMPUTE_MESH_CONTROL] = d->control;
+   params[TU_MESH_COMPUTE_MESH_CONTROL + 1] = d->control >> 32;
+   params[TU_MESH_COMPUTE_MESH_CHUNK_BASE] = base;
+   params[TU_MESH_COMPUTE_MESH_DRAW_ID] = draw_id;
+   params[TU_MESH_COMPUTE_MESH_ARENA] = d->outputs;
+   params[TU_MESH_COMPUTE_MESH_ARENA + 1] = d->outputs >> 32;
+   params[TU_MESH_COMPUTE_MESH_PAYLOAD] = d->payload;
+   params[TU_MESH_COMPUTE_MESH_PAYLOAD + 1] = d->payload >> 32;
+   params[TU_MESH_COMPUTE_MESH_PREFIX] = d->records;
+   params[TU_MESH_COMPUTE_MESH_PREFIX + 1] = d->records >> 32;
+
+   struct tu_dispatch_info info = {};
+   if (count) {
+      info.blocks[0] = count;
+      info.blocks[1] = info.blocks[2] = 1;
+   } else {
+      info.indirect = d->control + (TU_MESH_COMPUTE_CB_DISPATCH + 4 * k) * 4;
+   }
+   tu_mesh_compute_dispatch<CHIP>(cmd, cs, d->mesh, true, params, ARRAY_SIZE(params),
+                                  &info);
+
+   tu_set_render_mode<CHIP>(cs, {RM6_DIRECT_RENDER});
+
+   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, d->vs_params);
+
+   tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 6);
+   tu_cs_emit(cs, d->initiator);
+   tu_cs_emit(cs, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_NORMAL) |
+                  A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(
+                     tu_draw_indirect_dst_off(cmd, vs_params_offset(cmd))));
+   tu_cs_emit(cs, 1);
+   tu_cs_emit_qw(cs, draw_args);
+   tu_cs_emit(cs, 16);
+
+   /* The next pass overwrites what the draw reads. */
+   tu_cs_emit_wfi(cs);
+}
+
+/* The chunks of a draw whose mesh workgroup count is on the GPU, each run
+ * if the setup pass gave it work.
+ */
+template <chip CHIP>
+static void
+tu_mesh_compute_gpu_chunks(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                           const struct tu_mesh_compute_draw *d,
+                           uint32_t draw_id)
+{
+   const uint32_t max_dwords = tu_mesh_compute_pass_dwords(cmd, d->mesh) + 32;
+
+   for (uint32_t k = 0; k < TU_MESH_COMPUTE_MAX_CHUNKS; k++) {
+      tu_cs_reserve(cs, 7 + max_dwords);
+      if (cs->status != VK_SUCCESS)
+         return;
+
+      tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
+      tu_cs_emit_qw(cs, d->control + (TU_MESH_COMPUTE_CB_CHUNK_FLAGS + k) * 4);
+      tu_cs_emit_qw(cs, d->zero);
+      tu_cs_emit(cs, 0);
+      uint32_t *dwords = cs->cur;
+      tu_cs_emit(cs, 0);
+
+      uint32_t *start = cs->cur;
+      tu_mesh_compute_chunk<CHIP>(cmd, cs, d, draw_id, k, k * d->chunk, 0,
+                                  d->control +
+                                     (TU_MESH_COMPUTE_CB_DRAW + 4 * k) * 4);
+      assert(cs->cur - start <= max_dwords);
+      *dwords = cs->cur - start;
+   }
+}
+
+static uint32_t
+tu_mesh_compute_gpu_capacity(const struct tu_mesh_compute_layout *l)
+{
+   if (!l->has_task)
+      return 0;
+   uint32_t capacity = TU_MESH_COMPUTE_TASK_BUDGET / (16 + l->payload_stride);
+   return MAX2(capacity, 2) - 1;
+}
+
+template <chip CHIP>
+static void
+tu_mesh_compute_draw_direct(struct tu_cmd_buffer *cmd, uint32_t x, uint32_t y,
+                            uint32_t z)
+{
+   struct tu_cs *cs = &cmd->draw_cs;
+   const struct tu_mesh_compute_layout *l =
+      &cmd->state.shaders[MESA_SHADER_MESH]->mesh_compute;
+   uint64_t total = (uint64_t) x * y * z;
+   if (!total)
+      return;
+
+   uint32_t chunk = tu_mesh_compute_chunk_size(l);
+   struct tu_mesh_compute_draw d;
+
+   if (!l->has_task) {
+      if (!tu_mesh_compute_draw_begin<CHIP>(cmd, cs, &d, 0,
+                                            MIN2(total, chunk)))
+         return;
+
+      tu_mesh_compute_barrier<CHIP>(cmd, cs);
+      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 5);
+      tu_cs_emit_qw(cs, d.control + TU_MESH_COMPUTE_CB_GRID * 4);
+      tu_cs_emit(cs, x);
+      tu_cs_emit(cs, y);
+      tu_cs_emit(cs, z);
+      tu_mesh_compute_barrier<CHIP>(cmd, cs);
+
+      uint64_t draw_args;
+      uint32_t *args = tu6_alloc_draw_records(
+         cmd, DIV_ROUND_UP(total, chunk), 4, &draw_args);
+      if (!args)
+         return;
+
+      for (uint64_t base = 0, k = 0; base < total; base += chunk, k++) {
+         uint32_t count = MIN2(total - base, chunk);
+         args[4 * k + 0] = count * d.verts_per_wg;
+         args[4 * k + 1] = 1;
+         args[4 * k + 2] = 0;
+         args[4 * k + 3] = 0;
+         tu_mesh_compute_chunk<CHIP>(cmd, cs, &d, 0, 0, base, count,
+                                     draw_args + k * 16);
+      }
+
+      tu_mesh_compute_draw_end<CHIP>(cmd, cs);
+      return;
+   }
+
+   /* Room for every task workgroup, up to a limit. */
+   const uint64_t max_capacity =
+      (256ull << 20) / (16 + l->payload_stride) - 1;
+   uint32_t capacity = MIN2(total, max_capacity);
+   if (capacity < total) {
+      static bool warned;
+      if (!warned) {
+         warned = true;
+         mesa_logw("turnip: a compute mesh draw has %" PRIu64 " task "
+                   "workgroups, only %u are run", total, capacity);
+      }
+   }
+
+   if (!tu_mesh_compute_draw_begin<CHIP>(cmd, cs, &d, capacity, chunk))
+      return;
+
+   struct tu_cs_memory grid;
+   VkResult result = tu_cs_alloc(&cmd->sub_cs, 1, 4, &grid);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+   grid.map[0] = x;
+   grid.map[1] = y;
+   grid.map[2] = z;
+   grid.map[3] = 0;
+
+   tu_mesh_compute_barrier<CHIP>(cmd, cs);
+
+   struct tu_dispatch_info info = {};
+   info.blocks[0] = x;
+   info.blocks[1] = y;
+   info.blocks[2] = z;
+   tu_mesh_compute_task_pass<CHIP>(cmd, cs, &d, 0, &info);
+   tu_mesh_compute_setup_pass<CHIP>(cmd, cs, &d, grid.iova, 0, 0);
+   tu_mesh_compute_gpu_chunks<CHIP>(cmd, cs, &d, 0);
+
+   tu_mesh_compute_draw_end<CHIP>(cmd, cs);
+}
+
+/* count_iova is the address of the draw count, or 0. */
+template <chip CHIP>
+static void
+tu_mesh_compute_draw_indirect(struct tu_cmd_buffer *cmd, uint64_t iova,
+                              uint64_t count_iova, uint32_t draw_count,
+                              uint32_t stride)
+{
+   struct tu_cs *cs = &cmd->draw_cs;
+   const struct tu_mesh_compute_layout *l =
+      &cmd->state.shaders[MESA_SHADER_MESH]->mesh_compute;
+   struct tu_mesh_compute_draw d;
+
+   if (!tu_mesh_compute_draw_begin<CHIP>(cmd, cs, &d,
+                                         tu_mesh_compute_gpu_capacity(l),
+                                         tu_mesh_compute_chunk_size(l)))
+      return;
+
+   struct tu_cs_memory always_one = {};
+   if (count_iova && d.task) {
+      VkResult result = tu_cs_alloc(&cmd->sub_cs, 1, 1, &always_one);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
+      *always_one.map = 0xffffffff;
+   }
+
+   tu_mesh_compute_barrier<CHIP>(cmd, cs);
+
+   for (uint32_t i = 0; i < draw_count; i++) {
+      uint64_t grid = iova + (uint64_t) i * stride;
+
+      if (d.task) {
+         struct tu_dispatch_info info = {};
+         info.indirect = grid;
+
+         if (count_iova) {
+            /* Skips the task pass when i is at or past the draw count. */
+            const uint32_t max_dwords =
+               tu_mesh_compute_pass_dwords(cmd, d.task);
+            tu_cs_reserve(cs, 7 + 1 + max_dwords);
+            if (cs->status != VK_SUCCESS)
+               return;
+            tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
+            tu_cs_emit_qw(cs, always_one.iova);
+            tu_cs_emit_qw(cs, count_iova);
+            tu_cs_emit(cs, i);
+            tu_cs_emit(cs, 1);
+            uint32_t *nop = cs->cur;
+            tu_cs_emit(cs, 0);
+
+            uint32_t *start = cs->cur;
+            tu_mesh_compute_task_pass<CHIP>(cmd, cs, &d, i, &info);
+            assert(cs->cur - start <= max_dwords);
+            *nop = pm4_pkt7_hdr(CP_NOP, cs->cur - start);
+         } else {
+            tu_mesh_compute_task_pass<CHIP>(cmd, cs, &d, i, &info);
+         }
+      }
+
+      tu_mesh_compute_setup_pass<CHIP>(cmd, cs, &d, grid, i, count_iova);
+      tu_mesh_compute_gpu_chunks<CHIP>(cmd, cs, &d, i);
+   }
+
+   tu_mesh_compute_draw_end<CHIP>(cmd, cs);
+}
+
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer,
@@ -11529,6 +12195,13 @@ tu_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer,
                        uint32_t groupCountZ)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+
+   if (cmd->device->physical_device->mesh_shader_mode ==
+       TU_MESH_SHADER_COMPUTE) {
+      tu_mesh_compute_draw_direct<CHIP>(cmd, groupCountX, groupCountY,
+                                        groupCountZ);
+      return;
+   }
 
    tu8_draw_mesh_tasks<CHIP>(cmd, groupCountX, groupCountY, groupCountZ);
 }
@@ -11547,6 +12220,13 @@ tu_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer,
 
    if (!drawCount)
       return;
+
+   if (cmd->device->physical_device->mesh_shader_mode ==
+       TU_MESH_SHADER_COMPUTE) {
+      tu_mesh_compute_draw_indirect<CHIP>(cmd, vk_buffer_address(&buf->vk, offset),
+                                          0, drawCount, stride);
+      return;
+   }
 
    tu8_draw_mesh_tasks_indirect<CHIP>(cmd, vk_buffer_address(&buf->vk, offset),
                                       drawCount, stride);
@@ -11569,6 +12249,15 @@ tu_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer,
 
    if (!maxDrawCount)
       return;
+
+   if (cmd->device->physical_device->mesh_shader_mode ==
+       TU_MESH_SHADER_COMPUTE) {
+      tu_mesh_compute_draw_indirect<CHIP>(
+         cmd, vk_buffer_address(&buf->vk, offset),
+         vk_buffer_address(&count_buf->vk, countBufferOffset),
+         maxDrawCount, stride);
+      return;
+   }
 
    tu8_draw_mesh_tasks_indirect_count<CHIP>(
       cmd, vk_buffer_address(&buf->vk, offset),
@@ -12550,9 +13239,10 @@ tu_dgc_execute_dispatch(struct tu_cmd_buffer *cmd,
       shader->variant->instrlen >
       cmd->device->physical_device->info->props.instr_cache_size;
 
-   if (cmd->device->dbg_renderpass_stomp_cs) {
+   if (cmd->device->dbg_renderpass_stomp_cs || cmd->state.compute_state_stale) {
       tu_cs_emit_state_ib(cs, shader->state);
       cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+      cmd->state.compute_state_stale = false;
    }
 
    if (emit_instrlen_workaround) {

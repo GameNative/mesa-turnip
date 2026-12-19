@@ -108,11 +108,6 @@ struct tu_program_state
 
       uint64_t mesh_shader_descriptor;
 
-      /* Dynamic offsets of the task and mesh shaders on the compute mesh
-       * path.
-       */
-      struct tu_draw_state mesh_compute_dynamic_offsets[2];
-
       struct tu_push_constant_range shared_consts;
 
       struct tu_program_descriptor_linkage link[MESA_SHADER_MESH_STAGES];
@@ -369,5 +364,11 @@ tu_fill_render_pass_state(struct vk_render_pass_state *rp,
                           struct vk_multiview_state *mv,
                           const struct tu_render_pass *pass,
                           const struct tu_subpass *subpass);
+
+void
+tu6_emit_dynamic_offset(struct tu_cs *cs,
+                        const struct ir3_shader_variant *xs,
+                        const struct tu_shader *shader,
+                        const struct tu_program_state *program);
 
 #endif /* TU_PIPELINE_H */
