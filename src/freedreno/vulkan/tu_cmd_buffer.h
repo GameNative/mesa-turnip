@@ -294,6 +294,16 @@ struct tu_cache_state {
    BITMASK_ENUM(tu_cmd_flush_bits) bv_flush_bits;
 };
 
+/* Inputs of the last const draw state built by tu_emit_consts(). */
+struct tu_const_cache {
+   bool valid;
+   const struct tu_program_state *program;
+   const struct tu_shader *shaders[MESA_SHADER_MESH_STAGES];
+   uint64_t set_iova[MAX_SETS];
+   uint32_t push_constants[MAX_PUSH_CONSTANTS_SIZE / 4];
+   struct tu_draw_state state;
+};
+
 struct tu_vs_params {
    uint32_t vertex_offset;
    uint32_t first_instance;
@@ -686,6 +696,7 @@ struct tu_cmd_state
    struct tu_draw_state lrz_and_depth_plane_state;
 
    struct tu_vs_params last_vs_params;
+   struct tu_const_cache const_cache[2];
    bool last_draw_indexed;
 
    /* Set by tu_sw_multiview_draw() while it replays a draw for a single view

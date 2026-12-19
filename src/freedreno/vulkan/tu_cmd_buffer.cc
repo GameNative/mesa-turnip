@@ -8603,6 +8603,34 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
    if (dwords == 0)
       return (struct tu_draw_state) {};
 
+   /* The const state only depends on the bound shaders, the push constants
+    * and the descriptor set addresses. When none of them changed since the
+    * last build, the earlier draw state in sub_cs is still valid and equal.
+    */
+   struct tu_const_cache *cache = &cmd->state.const_cache[compute];
+   const struct tu_descriptor_state *cache_descriptors =
+      tu_get_descriptors_state(cmd, compute ? VK_PIPELINE_BIND_POINT_COMPUTE
+                                            : VK_PIPELINE_BIND_POINT_GRAPHICS);
+   const bool reuse = TU_DEBUG(CONST_REUSE);
+   if (reuse) {
+      const struct tu_program_state *program =
+         compute ? NULL : cmd->state.program;
+      if (cache->valid && cache->program == program &&
+          !memcmp(cache->shaders, cmd->state.shaders, sizeof(cache->shaders)) &&
+          !memcmp(cache->set_iova, cache_descriptors->set_iova,
+                  sizeof(cache->set_iova)) &&
+          !memcmp(cache->push_constants, cmd->push_constants,
+                  sizeof(cache->push_constants)))
+         return cache->state;
+      cache->valid = false;
+      cache->program = program;
+      memcpy(cache->shaders, cmd->state.shaders, sizeof(cache->shaders));
+      memcpy(cache->set_iova, cache_descriptors->set_iova,
+             sizeof(cache->set_iova));
+      memcpy(cache->push_constants, cmd->push_constants,
+             sizeof(cache->push_constants));
+   }
+
    struct tu_cs cs;
    tu_cs_begin_sub_stream(&cmd->sub_cs, dwords, &cs);
 
@@ -8610,7 +8638,12 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
       tu_emit_cs_consts<CHIP>(
          cmd, &cs, cs_shader,
          tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_COMPUTE));
-      return tu_cs_end_draw_state(&cmd->sub_cs, &cs);
+      struct tu_draw_state state = tu_cs_end_draw_state(&cmd->sub_cs, &cs);
+      if (reuse) {
+         cache->state = state;
+         cache->valid = true;
+      }
+      return state;
    }
 
    if (shared_consts->type == IR3_PUSH_CONSTS_SHARED) {
@@ -8639,7 +8672,12 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
       }
    }
 
-   return tu_cs_end_draw_state(&cmd->sub_cs, &cs);
+   struct tu_draw_state state = tu_cs_end_draw_state(&cmd->sub_cs, &cs);
+   if (reuse) {
+      cache->state = state;
+      cache->valid = true;
+   }
+   return state;
 }
 
 /* Returns true if stencil may be written when depth test fails.
