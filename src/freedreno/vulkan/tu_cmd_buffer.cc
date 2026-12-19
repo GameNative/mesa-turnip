@@ -8389,6 +8389,10 @@ tu6_const_size(struct tu_cmd_buffer *cmd,
       for (uint32_t type = MESA_SHADER_VERTEX; type <= MESA_SHADER_MESH; type++) {
          if (type == MESA_SHADER_COMPUTE || !cmd->state.shaders[type])
             continue;
+         /* Compute mesh shaders get their consts with each dispatch. */
+         if ((type == MESA_SHADER_TASK || type == MESA_SHADER_MESH) &&
+             cmd->state.shaders[type]->mesh_compute_stage)
+            continue;
          dwords += tu6_user_consts_size(&cmd->state.shaders[type]->const_state,
                                         ldgk,
                                         load_shader_consts_via_preamble,

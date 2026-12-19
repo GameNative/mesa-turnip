@@ -1572,7 +1572,7 @@ tu6_emit_program_config(struct tu_cs *cs,
    /* With mesh and task shaders the draw states are executed as part of CP_EXEC_CS, and writing SP_UPDATE_CNTL may
     * invalidate direct CP_LOAD_STATE6 emitted by the AQE beforehand. See tu6_emit_cs_config().
     */
-   if (!mesh) {
+   if (!tu_shader_is_native_mesh(mesh)) {
       crb.add(SP_UPDATE_CNTL(CHIP, .vs_state = true, .hs_state = true,
                              .ds_state = true, .gs_state = true,
                              .fs_state = true, .gfx_uav = true,
@@ -3246,7 +3246,16 @@ tu_emit_program_state(struct tu_cs *sub_cs,
       variants[stage] = shaders[stage] ? shaders[stage]->variant : NULL;
    }
 
+   /* Compute mesh shaders are compute shaders with their own state, and the
+    * generated vertex shader is the pre-rasterization stage.
+    */
    const struct tu_shader *mesh = shaders[MESA_SHADER_MESH];
+   const bool compute_mesh = mesh && !tu_shader_is_native_mesh(mesh);
+   if (compute_mesh) {
+      variants[MESA_SHADER_TASK] = NULL;
+      variants[MESA_SHADER_MESH] = NULL;
+      mesh = NULL;
+   }
 
    uint32_t safe_variants =
       ir3_trim_constlen(variants, dev->compiler);
@@ -3280,6 +3289,18 @@ tu_emit_program_state(struct tu_cs *sub_cs,
       }
    }
 
+   if (compute_mesh) {
+      for (unsigned i = 0; i < 2; i++) {
+         const struct tu_shader *shader =
+            shaders[i ? MESA_SHADER_MESH : MESA_SHADER_TASK];
+         if (shader) {
+            memcpy(prog->stage_blake3[i ? MESA_SHADER_MESH : MESA_SHADER_TASK],
+                   shader->variant->blake3_str,
+                   sizeof(shader->variant->blake3_str));
+         }
+      }
+   }
+
    for (unsigned i = 0; i < ARRAY_SIZE(variants); i++) {
       if (!variants[i])
          continue;
@@ -3306,6 +3327,22 @@ tu_emit_program_state(struct tu_cs *sub_cs,
    for (unsigned i = 0; i < MAX_SETS; i++) {
       prog->dynamic_descriptor_offsets[i] = dynamic_descriptor_offset;
       dynamic_descriptor_offset += dynamic_descriptor_sizes[i];
+   }
+
+   /* Dynamic offsets of the compute mesh shaders, emitted before each of
+    * their dispatches.
+    */
+   if (compute_mesh) {
+      for (unsigned i = 0; i < 2; i++) {
+         const struct tu_shader *shader =
+            shaders[i ? MESA_SHADER_MESH : MESA_SHADER_TASK];
+         if (!shader)
+            continue;
+         tu_cs_begin_sub_stream(sub_cs, 64, &prog_cs);
+         tu6_emit_dynamic_offset(&prog_cs, shader->variant, shader, prog);
+         prog->mesh_compute_dynamic_offsets[i] =
+            tu_cs_end_draw_state(sub_cs, &prog_cs);
+      }
    }
 
    /* Emit HLSQ_xS_CNTL/HLSQ_SP_xS_CONFIG *first*, before emitting anything
@@ -5053,7 +5090,7 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
    DRAW_STATE_COND(vertex_stride, TU_DYNAMIC_STATE_VB_STRIDE,
                    pipeline->shaders[MESA_SHADER_VERTEX] || pipeline->shaders[MESA_SHADER_MESH],
                    builder->graphics_state.vi,
-                   tu_shader_is_native_mesh(pipeline->shaders[MESA_SHADER_MESH]));
+                   pipeline->shaders[MESA_SHADER_MESH] != NULL);
    /* If (a) per-view viewport is used or (b) we don't know yet, then we need
     * to set viewport and stencil state dynamically.
     *

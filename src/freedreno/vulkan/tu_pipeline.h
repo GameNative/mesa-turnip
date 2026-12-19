@@ -108,6 +108,11 @@ struct tu_program_state
 
       uint64_t mesh_shader_descriptor;
 
+      /* Dynamic offsets of the task and mesh shaders on the compute mesh
+       * path.
+       */
+      struct tu_draw_state mesh_compute_dynamic_offsets[2];
+
       struct tu_push_constant_range shared_consts;
 
       struct tu_program_descriptor_linkage link[MESA_SHADER_MESH_STAGES];
