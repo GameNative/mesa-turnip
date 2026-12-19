@@ -9190,6 +9190,42 @@ tu_flush_dynamic_input_attachments(struct tu_cmd_buffer *cmd)
 }
 
 template <chip CHIP>
+static void
+tu6_emit_pc_cntl(struct tu_cmd_buffer *cmd, struct tu_cs *cs, bool indexed)
+{
+   bool primitive_restart_enabled =
+      cmd->vk.dynamic_graphics_state.ia.primitive_restart_enable;
+
+   bool primitive_restart = primitive_restart_enabled && indexed;
+   bool provoking_vtx_last =
+      cmd->vk.dynamic_graphics_state.rs.provoking_vertex ==
+      VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+
+   /* With per-vertex FS inputs or barycentric coordinates, D3D vertex
+    * ordering is enabled. With provoking-vertex-last it is only enabled
+    * for VPC, which then does not get provoking_vtx_last.
+    */
+   const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+   bool fs_per_vertex = CHIP >= A8XX && fs && fs->variant &&
+      (fs->variant->per_vertex_inputs || fs->variant->bary_coord);
+
+   uint32_t primitive_cntl_0 =
+      PC_CNTL(CHIP, .primitive_restart = primitive_restart,
+              .provoking_vtx_last = provoking_vtx_last,
+              .d3d_vertex_ordering = fs_per_vertex && !provoking_vtx_last)
+         .value;
+   tu_cs_emit_regs(cs, PC_CNTL(CHIP, .dword = primitive_cntl_0));
+   if (CHIP >= A7XX) {
+      uint32_t vpc_primitive_cntl_0 =
+         fs_per_vertex && provoking_vtx_last
+            ? PC_CNTL(CHIP, .primitive_restart = primitive_restart,
+                      .d3d_vertex_ordering = true).value
+            : primitive_cntl_0;
+      tu_cs_emit_regs(cs, VPC_PC_CNTL(CHIP, .dword = vpc_primitive_cntl_0));
+   }
+}
+
+template <chip CHIP>
 static VkResult
 tu6_draw_common(struct tu_cmd_buffer *cmd,
                 struct tu_cs *cs,
@@ -9258,36 +9294,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
       (CHIP >= A8XX && (cmd->state.dirty & TU_CMD_DIRTY_FS) &&
        (cmd->device->vk.enabled_features.fragmentShaderBarycentric ||
         cmd->device->vk.enabled_features.meshShader))) {
-      bool primitive_restart_enabled =
-         cmd->vk.dynamic_graphics_state.ia.primitive_restart_enable;
-
-      bool primitive_restart = primitive_restart_enabled && indexed;
-      bool provoking_vtx_last =
-         cmd->vk.dynamic_graphics_state.rs.provoking_vertex ==
-         VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
-
-      /* With per-vertex FS inputs or barycentric coordinates, D3D vertex
-       * ordering is enabled. With provoking-vertex-last it is only enabled
-       * for VPC, which then does not get provoking_vtx_last.
-       */
-      const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
-      bool fs_per_vertex = CHIP >= A8XX && fs && fs->variant &&
-         (fs->variant->per_vertex_inputs || fs->variant->bary_coord);
-
-      uint32_t primitive_cntl_0 =
-         PC_CNTL(CHIP, .primitive_restart = primitive_restart,
-                 .provoking_vtx_last = provoking_vtx_last,
-                 .d3d_vertex_ordering = fs_per_vertex && !provoking_vtx_last)
-            .value;
-      tu_cs_emit_regs(cs, PC_CNTL(CHIP, .dword = primitive_cntl_0));
-      if (CHIP >= A7XX) {
-         uint32_t vpc_primitive_cntl_0 =
-            fs_per_vertex && provoking_vtx_last
-               ? PC_CNTL(CHIP, .primitive_restart = primitive_restart,
-                         .d3d_vertex_ordering = true).value
-               : primitive_cntl_0;
-         tu_cs_emit_regs(cs, VPC_PC_CNTL(CHIP, .dword = vpc_primitive_cntl_0));
-      }
+      tu6_emit_pc_cntl<CHIP>(cmd, cs, indexed);
    }
 
    if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
@@ -11671,6 +11678,13 @@ struct tu_mesh_compute_draw {
    uint32_t chunk;
    uint32_t verts_per_wg;
    uint32_t initiator;
+   struct tu_draw_state vs_params;
+   /* TU_MESH_COMPUTE_VS_* switches of the vertex stage. */
+   uint32_t vs_flags;
+   /* Sets the graphics state again between the compute passes and the
+    * draw.
+    */
+   bool restore_state;
 };
 
 static void
@@ -12024,7 +12038,7 @@ tu_mesh_compute_vs_params_dwords(struct tu_cmd_buffer *cmd)
 template <chip CHIP>
 static void
 tu_mesh_compute_emit_vs_params(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
-                               uint64_t outputs)
+                               uint64_t outputs, uint32_t flags)
 {
    const unsigned units = tu_mesh_compute_vs_const_units(cmd);
    if (cmd->device->physical_device->info->props.load_shader_consts_via_preamble)
@@ -12038,7 +12052,8 @@ tu_mesh_compute_emit_vs_params(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_cs_emit(cs, 0);
    tu_cs_emit(cs, 0);
    tu_cs_emit_qw(cs, outputs);
-   for (unsigned i = 2; i < 4 * units; i++)
+   tu_cs_emit(cs, flags);
+   for (unsigned i = 3; i < 4 * units; i++)
       tu_cs_emit(cs, 0);
 }
 
@@ -12057,6 +12072,15 @@ tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    d->max_draws = max_draws;
    d->capacity = capacity;
    d->chunk = chunk;
+
+   /* Test-only switches, read when the draw is recorded: "degenerate" draws
+    * the primitives that are not drawn as zero-area triangles, "restore"
+    * sets the graphics state again right before each draw.
+    */
+   const char *test = getenv("TU_MESH_COMPUTE_TEST");
+   d->vs_flags = test && strstr(test, "degenerate")
+                    ? TU_MESH_COMPUTE_VS_DEGENERATE_CULLED : 0;
+   d->restore_state = test && strstr(test, "restore");
 
    cmd->state.rp.has_mesh = true;
 
@@ -12103,14 +12127,13 @@ tu_mesh_compute_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
     * the call. Each draw also loads it right before it runs.
     */
    struct tu_cs vs_cs;
-   struct tu_draw_state vs_params =
-      tu_cs_draw_state(&cmd->sub_cs, &vs_cs,
-                       tu_mesh_compute_vs_params_dwords(cmd));
-   tu_mesh_compute_emit_vs_params<CHIP>(cmd, &vs_cs, d->outputs);
+   d->vs_params = tu_cs_draw_state(&cmd->sub_cs, &vs_cs,
+                                   tu_mesh_compute_vs_params_dwords(cmd));
+   tu_mesh_compute_emit_vs_params<CHIP>(cmd, &vs_cs, d->outputs, d->vs_flags);
    assert(vs_cs.cur == vs_cs.end);
 
    tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
-   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, vs_params);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, d->vs_params);
 
    /* What the setup and advance passes read besides their params, once
     * the earlier work on the arena is done.
@@ -12229,6 +12252,48 @@ tu_mesh_compute_task_pass(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
  * is the number of workgroups, or 0 to take the chunk's arguments from the
  * control block.
  */
+/* Sets every graphics draw state group and the primitive control registers
+ * again, as for the first draw of a render pass, after the compute passes of
+ * a call.
+ */
+template <chip CHIP>
+static void
+tu_mesh_compute_restore_state(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                              const struct tu_mesh_compute_draw *d)
+{
+   const struct tu_program_state *program = cmd->state.program;
+
+   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * (TU_DRAW_STATE_COUNT - 2));
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PROGRAM_CONFIG, program->config_state);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS, program->vs_state);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_BINNING, program->vs_binning_state);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_HS, program->hs_state);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DS, program->ds_state);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS, program->gs_state);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS_BINNING, program->gs_binning_state);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS, program->fs_state);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VPC, program->vpc_state);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PRIM_MODE_GMEM, cmd->state.prim_order_gmem);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_CONST, cmd->state.shader_const);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DESC_SETS, cmd->state.desc_sets);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DESC_SETS_LOAD, cmd->state.load_state);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VB, cmd->state.vertex_buffers);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, d->vs_params);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS_PARAMS, cmd->state.fs_params);
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_LRZ_AND_DEPTH_PLANE,
+                         cmd->state.lrz_and_depth_plane_state);
+   for (uint32_t i = 0; i < ARRAY_SIZE(cmd->state.dynamic_state); i++) {
+      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i,
+                            i == TU_DYNAMIC_STATE_VERTEX_INPUT
+                               ? (struct tu_draw_state) {}
+                               : cmd->state.dynamic_state[i]);
+   }
+
+   tu6_emit_pc_cntl<CHIP>(cmd, cs, false);
+   tu_cs_emit_regs(cs, PC_RESTART_INDEX(CHIP,
+      cmd->vk.dynamic_graphics_state.ia.primitive_restart_index));
+}
+
 template <chip CHIP>
 static void
 tu_mesh_compute_chunk(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
@@ -12260,8 +12325,11 @@ tu_mesh_compute_chunk(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
 
    tu_set_render_mode<CHIP>(cs, {RM6_DIRECT_RENDER});
 
+   if (d->restore_state)
+      tu_mesh_compute_restore_state<CHIP>(cmd, cs, d);
+
    /* The compute passes since the draw states ran may have dropped it. */
-   tu_mesh_compute_emit_vs_params<CHIP>(cmd, cs, d->outputs);
+   tu_mesh_compute_emit_vs_params<CHIP>(cmd, cs, d->outputs, d->vs_flags);
 
    tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 6);
    tu_cs_emit(cs, d->initiator);
