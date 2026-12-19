@@ -276,9 +276,10 @@ tu_has_cooperative_matrix(const struct tu_physical_device *device)
           !device->expose_double_threadsize;
 }
 
-/* Fragment shader interlock and barycentrics are A8XX only and opt-in until
- * validated on hardware: vkd3d-proton turns on ROVs, feature level 12_1 and
- * GetAttributeAtVertex when they are present.
+/* Fragment shader interlock and barycentrics are A8XX only. They are on by
+ * default there; tu_fragment_shader_interlock=false and
+ * tu_fragment_shader_barycentric=false hide them, since vkd3d-proton turns on
+ * ROVs, feature level 12_1 and GetAttributeAtVertex when they are present.
  */
 static bool
 tu_has_fragment_shader_interlock(const struct tu_physical_device *device)
