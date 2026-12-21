@@ -9674,6 +9674,7 @@ tu6_emit_driver_params_consts(struct tu_cs *cs,
    tu_cs_emit_qw(cs, consts_iova);
 }
 
+template <chip CHIP>
 static void
 tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
                    struct tu_cs *indirect_draw_cs,
@@ -9723,6 +9724,10 @@ tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
    uint32_t driver_params_size_vec4 = 0;
    bool need_ubo = load_shader_consts_via_preamble;
    const bool need_consts = !load_shader_consts_via_preamble || !indirect;
+   /* This state replaces the one from tu6_emit_empty_vs_params(), so it has
+    * to carry the same VS const invalidation.
+    */
+   const bool invalidate_vs_consts = load_shader_consts_via_preamble && indirect;
 
    if (offset) {
       if (need_ubo) {
@@ -9739,6 +9744,8 @@ tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
    }
 
    uint32_t vs_params_size = 0;
+   if (invalidate_vs_consts)
+      vs_params_size += 2; /* SP_UPDATE_CNTL (2) */
    if (!indirect)
       vs_params_size += 3; /* VFD regs (3) */
    if (offset) {
@@ -9754,6 +9761,9 @@ tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
+
+   if (invalidate_vs_consts)
+      tu_cs_emit_regs(&cs, SP_UPDATE_CNTL(CHIP, .vs_state = true));
 
    if (!indirect) {
       tu_cs_emit_regs(&cs,
@@ -9806,7 +9816,7 @@ tu6_emit_empty_vs_params(struct tu_cmd_buffer *cmd)
        * and VFD_INSTANCE_START_OFFSET from the indirect buffer, and a draw
        * state writing them would clobber those values.
        */
-      tu6_emit_vs_params(cmd, NULL, 0, 0, 0, 0, /* indirect = */ true);
+      tu6_emit_vs_params<CHIP>(cmd, NULL, 0, 0, 0, 0, /* indirect = */ true);
       return;
    }
 
@@ -9864,7 +9874,7 @@ tu6_hw_draw_params_draw_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu6_emit_empty_vs_params<CHIP>(cmd);
    tu6_draw_common<CHIP>(cmd, cs, indexed, vertex_count);
    if (vs_params_offset(cmd))
-      tu6_emit_vs_params(cmd, cs, 0, 0, 0, 0, true);
+      tu6_emit_vs_params<CHIP>(cmd, cs, 0, 0, 0, 0, true);
 }
 
 /* The CP only has to write the draw params to the VS consts when the VS reads
@@ -9932,7 +9942,7 @@ tu_CmdDraw(VkCommandBuffer commandBuffer,
       return;
    }
 
-   tu6_emit_vs_params(cmd, NULL, 0, firstVertex, firstInstance);
+   tu6_emit_vs_params<CHIP>(cmd, NULL, 0, firstVertex, firstInstance);
 
    tu6_draw_common<CHIP>(cmd, cs, false, vertexCount);
 
@@ -9999,7 +10009,7 @@ tu_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
 
    uint32_t i = 0;
    vk_foreach_multi_draw(draw, i, pVertexInfo, drawCount, stride) {
-      tu6_emit_vs_params(cmd, NULL, i, draw->firstVertex, firstInstance);
+      tu6_emit_vs_params<CHIP>(cmd, NULL, i, draw->firstVertex, firstInstance);
 
       if (i == 0)
          tu6_draw_common<CHIP>(cmd, cs, false, max_vertex_count);
@@ -10090,7 +10100,7 @@ tu_CmdDrawIndexed(VkCommandBuffer commandBuffer,
       return;
    }
 
-   tu6_emit_vs_params(cmd, NULL, 0, vertexOffset, firstInstance);
+   tu6_emit_vs_params<CHIP>(cmd, NULL, 0, vertexOffset, firstInstance);
 
    tu6_draw_common<CHIP>(cmd, cs, true, indexCount);
 
@@ -10183,7 +10193,7 @@ tu_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
    uint32_t i = 0;
    vk_foreach_multi_draw_indexed(draw, i, pIndexInfo, drawCount, stride) {
       int32_t vertexOffset = pVertexOffset ? *pVertexOffset : draw->vertexOffset;
-      tu6_emit_vs_params(cmd, NULL, i, vertexOffset, firstInstance);
+      tu6_emit_vs_params<CHIP>(cmd, NULL, i, vertexOffset, firstInstance);
 
       if (i == 0)
          tu6_draw_common<CHIP>(cmd, cs, true, max_index_count);
@@ -10296,7 +10306,7 @@ tu_CmdDrawIndirect(VkCommandBuffer commandBuffer,
       uint32_t chunk = MIN2(remaining, limit);
 
       if (dst_off)
-         tu6_emit_vs_params(cmd, cs, 0, 0, 0, draw_id_offset, true);
+         tu6_emit_vs_params<CHIP>(cmd, cs, 0, 0, 0, draw_id_offset, true);
 
       tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 6);
       tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
@@ -10357,7 +10367,7 @@ tu_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer,
       uint32_t chunk = MIN2(remaining, limit);
 
       if (dst_off)
-         tu6_emit_vs_params(cmd, cs, 0, 0, 0, draw_id_offset, true);
+         tu6_emit_vs_params<CHIP>(cmd, cs, 0, 0, 0, draw_id_offset, true);
 
       tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 9);
       tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
@@ -10461,7 +10471,7 @@ tu6_emit_indirect_count_split(struct tu_cmd_buffer *cmd,
       const uint64_t indirect_slice_va = indirect_va + (uint64_t)i * limit * stride;
 
       if (dst_off)
-         tu6_emit_vs_params(cmd, cs, 0, 0, 0, i * limit, true);
+         tu6_emit_vs_params<CHIP>(cmd, cs, 0, 0, 0, i * limit, true);
 
       tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, indexed ? 11 : 8);
       tu_cs_emit(cs, draw_initiator);
@@ -10518,7 +10528,7 @@ tu_CmdDrawIndirectCount(VkCommandBuffer commandBuffer,
                                     limit, dst_off);
    } else {
       if (dst_off)
-         tu6_emit_vs_params(cmd, cs, 0, 0, 0, 0, true);
+         tu6_emit_vs_params<CHIP>(cmd, cs, 0, 0, 0, 0, true);
 
       tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 8);
       tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
@@ -10569,7 +10579,7 @@ tu_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer,
                                     limit, dst_off);
    } else {
       if (dst_off)
-         tu6_emit_vs_params(cmd, cs, 0, 0, 0, 0, true);
+         tu6_emit_vs_params<CHIP>(cmd, cs, 0, 0, 0, 0, true);
 
       tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 11);
       tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
@@ -10608,7 +10618,7 @@ tu_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
     */
    draw_wfm(cmd);
 
-   tu6_emit_vs_params(cmd, NULL, 0, 0, firstInstance);
+   tu6_emit_vs_params<CHIP>(cmd, NULL, 0, 0, firstInstance);
 
    tu6_draw_common<CHIP>(cmd, cs, false, 0);
 
@@ -13724,7 +13734,7 @@ tu_dgc_execute_draws(struct tu_cmd_buffer *cmd,
 
    const uint32_t dst_off = vs_params_offset(cmd);
    if (dst_off)
-      tu6_emit_vs_params(cmd, cs, 0, 0, 0, 0, true);
+      tu6_emit_vs_params<CHIP>(cmd, cs, 0, 0, 0, 0, true);
 
    /* The sequences write push constants and vertex buffers directly. Drop
     * the draw states that would otherwise be replayed over them at each
