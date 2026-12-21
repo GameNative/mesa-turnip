@@ -193,6 +193,17 @@ tu_nir_lower_softfloat64(struct tu_device *dev, nir_shader *nir)
    ir3_optimize_loop(dev->compiler, &optimize_options, nir);
 }
 
+static bool
+tu_read_first_invocation_to_self(nir_builder *b, nir_intrinsic_instr *intr,
+                                 void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_read_first_invocation)
+      return false;
+
+   nir_def_replace(&intr->def, intr->src[0].ssa);
+   return true;
+}
+
 nir_shader *
 tu_spirv_to_nir(struct tu_device *dev,
                 void *mem_ctx,
@@ -211,6 +222,19 @@ tu_spirv_to_nir(struct tu_device *dev,
                                       mem_ctx, &nir);
    if (result != VK_SUCCESS)
       return NULL;
+
+   /* On chips that run two waves per dispatch, subgroupBroadcastFirst in the
+    * vertex pipeline stages returned a wrong value (seen on the Adreno 830).
+    * Games that use it on a per-draw index (gl_InstanceIndex + gl_DrawID) then
+    * fetched the wrong draw data. Each invocation reads its own value in these
+    * stages instead.
+    */
+   if (dev->physical_device->info->props.has_dual_wave_dispatch &&
+       stage != MESA_SHADER_FRAGMENT && !mesa_shader_stage_is_compute(stage)) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               tu_read_first_invocation_to_self, nir_metadata_control_flow,
+               NULL);
+   }
 
    if (stage == MESA_SHADER_FRAGMENT) {
       bool progress = false;
