@@ -374,8 +374,7 @@ tu8_emit_mesh_program_state(struct tu_cs *sub_cs,
                             const struct tu_shader *mesh,
                             struct tu_shader *fs_shader,
                             struct tu_draw_state fs_state,
-                            const struct ir3_shader_variant *fs,
-                            bool real_fs);
+                            const struct ir3_shader_variant *fs);
 
 void
 tu_fill_render_pass_state(struct vk_render_pass_state *rp,

@@ -2118,10 +2118,9 @@ tu8_mesh_ndrange(const struct ir3_shader_variant *v)
 static void
 tu8_emit_mesh_descriptor(struct tu_cs *cs, const struct tu_mesh_layout *l,
                          const struct tu_shader *task,
-                         const struct tu_shader *mesh, bool real_fs)
+                         const struct tu_shader *mesh)
 {
    tu_cs_emit(cs, COND(task, A8XX_MESH_SHADER_0_TASK_SHADER_EN) |
-                  COND(!real_fs, A8XX_MESH_SHADER_0_SKIP_DRAW) |
                   COND(l->writes_cull_primitive, A8XX_MESH_SHADER_0_MESH_VIS_EN) |
                   COND(l->num_prim_attrs, A8XX_MESH_SHADER_0_USE_PRIMITIVE_VARYINGS) |
                   COND(!tu8_mesh_vtx_valid(l, VARYING_SLOT_POS), 1u << 4) |
@@ -2176,7 +2175,7 @@ tu8_emit_mesh_program_state(struct tu_cs *sub_cs, struct tu_program_state *prog,
                             const struct tu_shader *mesh,
                             struct tu_shader *fs_shader,
                             struct tu_draw_state fs_state,
-                            const struct ir3_shader_variant *fs, bool real_fs)
+                            const struct ir3_shader_variant *fs)
 {
    struct tu_cs_memory binary;
    VkResult result = tu_cs_alloc(sub_cs, 1, TU8_MESH_PASSTHROUGH_VS_DWORDS,
@@ -2187,7 +2186,7 @@ tu8_emit_mesh_program_state(struct tu_cs *sub_cs, struct tu_program_state *prog,
    /* end */
    binary.map[1] = 0x03000000;
 
-   uint32_t fs_dwords = real_fs ? fs_state.size : 0;
+   uint32_t fs_dwords = fs_state.size;
    struct tu8_mesh_pa pa = tu8_mesh_pa(l, fs);
    struct tu_cs cs;
 
@@ -2210,7 +2209,7 @@ tu8_emit_mesh_program_state(struct tu_cs *sub_cs, struct tu_program_state *prog,
    prog->fs_state = (struct tu_draw_state) {};
 
    tu_cs_begin_sub_stream(sub_cs, TU8_MESH_DESCRIPTOR_DWORDS, &cs);
-   tu8_emit_mesh_descriptor(&cs, l, task, mesh, real_fs);
+   tu8_emit_mesh_descriptor(&cs, l, task, mesh);
    prog->mesh_shader_descriptor = tu_cs_end_draw_state(sub_cs, &cs).iova;
 }
 
@@ -3386,14 +3385,12 @@ tu_emit_program_state(struct tu_cs *sub_cs,
 
    if (mesh) {
       struct tu_shader *fs_shader = shaders[MESA_SHADER_FRAGMENT];
-      bool real_fs = fs_shader != dev->empty_fs &&
-                     fs_shader != dev->empty_fs_fdm;
       const struct tu_mesh_layout *l = &mesh->aqe_layout;
 
       tu8_emit_mesh_program_state(sub_cs, prog, l, shaders[MESA_SHADER_TASK],
                                   mesh, fs_shader,
                                   draw_states[MESA_SHADER_FRAGMENT],
-                                  variants[MESA_SHADER_FRAGMENT], real_fs);
+                                  variants[MESA_SHADER_FRAGMENT]);
 
       prog->hs_state = prog->ds_state = prog->gs_state =
          prog->gs_binning_state = (struct tu_draw_state) {};
