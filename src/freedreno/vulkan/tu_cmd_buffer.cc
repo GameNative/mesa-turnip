@@ -10726,6 +10726,15 @@ tu8_mesh_draw_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    if (!tu8_mesh_bo_init(cmd))
       return NULL;
 
+   /* At the start of a render pass all draw states are set again. The VS params
+    * of an earlier non-mesh draw would then load vertex shader constants along
+    * with the start of the mesh workgroups, which hangs the GPU.
+    */
+   if (cmd->state.vs_params.size) {
+      cmd->state.vs_params = (struct tu_draw_state) {};
+      cmd->state.dirty |= TU_CMD_DIRTY_VS_PARAMS;
+   }
+
    tu6_draw_common<CHIP>(cmd, cs, false, 0);
 
    /* The passthrough vertex stage brings its own vertex fetch state, and all
@@ -10794,6 +10803,10 @@ tu8_mesh_draw_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
    tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + TU_DYNAMIC_STATE_VERTEX_INPUT,
                          cmd->state.dynamic_state[TU_DYNAMIC_STATE_VERTEX_INPUT]);
+
+   /* The next draw uploads its own vertex stage params. */
+   cmd->state.last_vs_params.empty = false;
+   cmd->state.dirty |= TU_CMD_DIRTY_VS_PARAMS;
 
    trace_end_draw(&cmd->rp_trace, cs);
 }
